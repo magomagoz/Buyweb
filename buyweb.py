@@ -1,6 +1,5 @@
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote_plus
 import requests
 import streamlit as st
 
@@ -119,9 +118,17 @@ CARRIER_STORES: Set[str] = {
     "handyflash", "modeo", "klarmobil", "congstar", "freenet",
 }
 
+ITALIAN_TECH_DOMAINS: List[str] = [
+    "amazon.it",
+    "mediaworld.it",
+    "unieuro.it",
+    "euronics.it",
+    "trony.it",
+    "apple.com/it",
+]
+
 
 def parse_price(raw_price: Any) -> Optional[float]:
-    """Estrae un valore numerico float da stringhe come '€ 759,00', '$799.00' o '759.99 EUR'."""
     if raw_price is None:
         return None
     if isinstance(raw_price, (int, float)):
@@ -155,7 +162,6 @@ def parse_price(raw_price: Any) -> Optional[float]:
 
 
 def detect_currency_symbol(raw_price: Any, gl: str) -> str:
-    """Rileva il simbolo o la valuta dal prezzo grezzo o dal mercato."""
     text = str(raw_price or "")
     if "€" in text or "EUR" in text.upper():
         return "€"
@@ -167,7 +173,6 @@ def detect_currency_symbol(raw_price: Any, gl: str) -> str:
 
 
 def format_amount(amount: Optional[float], symbol: str = "€", fallback_text: str = "N/D") -> str:
-    """Formatta un importo numerico con il simbolo di valuta."""
     if amount is None:
         return fallback_text
     if symbol == "€":
@@ -177,7 +182,6 @@ def format_amount(amount: Optional[float], symbol: str = "€", fallback_text: s
 
 
 def sanitize_url(raw_url: Any) -> str:
-    """Verifica che l'URL sia un link http/https valido e pulito."""
     if not raw_url:
         return ""
     url = str(raw_url).strip()
@@ -186,8 +190,20 @@ def sanitize_url(raw_url: Any) -> str:
     return url
 
 
+def extract_direct_store_url(item: Dict[str, Any]) -> str:
+    """Restituisce SOLO un URL diretto verso un sito esterno (mai pagine di ricerca o schede Google)."""
+    for key in ("link", "offers_link", "product_link"):
+        url = sanitize_url(item.get(key))
+        if not url:
+            continue
+        low = url.lower()
+        if "google." in low or "/search" in low:
+            continue
+        return url
+    return ""
+
+
 def is_editorial_or_carrier_site(url: str, store_name: str, exclude_contracts: bool) -> bool:
-    """Verifica se l'URL appartiene a un sito editoriale/comparatore o a un rivenditore di abbonamenti."""
     low_url = url.lower()
     low_store = store_name.lower()
     if any(dom in low_url or dom.split(".")[0] in low_store for dom in EDITORIAL_DOMAINS):
@@ -197,34 +213,7 @@ def is_editorial_or_carrier_site(url: str, store_name: str, exclude_contracts: b
     return False
 
 
-def build_reliable_offer_link(item: Dict[str, Any], title: str, store_name: str, gl: str) -> str:
-    """
-    Restituisce un link sempre apribile su Safari/iPad:
-    - se esiste un link diretto allo store (non google.com), lo usa;
-    - altrimenti genera una ricerca mirata sul venditore + prodotto (più affidabile dei redirect Google Shopping).
-    """
-    direct_candidates = [
-        sanitize_url(item.get("link")),
-        sanitize_url(item.get("offers_link")),
-        sanitize_url(item.get("product_link")),
-    ]
-    for url in direct_candidates:
-        if not url:
-            continue
-        low = url.lower()
-        # I link diretti agli e-commerce funzionano sempre; i redirect /shopping/product spesso bloccano o scadono
-        if "google." not in low:
-            return url
-
-    # Fallback sempre funzionante su qualsiasi browser mobile/desktop
-    domain = "google.it" if gl == "it" else "google.com"
-    clean_store = re.sub(r"\.(it|de|fr|es|com|co\.uk)$", "", store_name, flags=re.IGNORECASE).strip()
-    q = f"{title} {clean_store}".strip()
-    return f"https://www.{domain}/search?q={quote_plus(q)}"
-
-
 def tokenize_query(query: str) -> List[str]:
-    """Estrae parole significative per verificare la pertinenza."""
     raw_tokens = re.findall(r"[a-z0-9àèéìòù\"”]+", query.lower())
     stopwords = {
         "con", "per", "da", "il", "lo", "la", "i", "gli", "le", "un", "una", "e", "o",
@@ -234,13 +223,6 @@ def tokenize_query(query: str) -> List[str]:
 
 
 def classify_match_tier(title: str, query_tokens: List[str], strict_match: bool) -> Tuple[int, int]:
-    """
-    Restituisce (tier, hits):
-      tier 1 = match esatto di tutti i token del modello richiesto
-      tier 2 = variante attinente dello stesso device (senza brand concorrenti)
-      tier 3 = corrispondenza parziale coerente (solo se strict_match è disattivato)
-      tier 99 = escluso (brand concorrente o fuori tema)
-    """
     t_lower = title.lower()
     if not query_tokens:
         return (1, 0)
@@ -279,7 +261,6 @@ def classify_match_tier(title: str, query_tokens: List[str], strict_match: bool)
 
 
 def has_contract_or_subscription(text: str) -> bool:
-    """Rileva offerte vincolate ad abbonamenti telefonici o rate operatore."""
     low = text.lower()
     contract_patterns = [
         r"\bvertrag\b",
@@ -300,7 +281,6 @@ def has_contract_or_subscription(text: str) -> bool:
 
 
 def get_market_configs(market_scope: str) -> List[Tuple[str, str, str]]:
-    """Restituisce le tuple (gl, hl, etichetta_mercato) per la scope selezionata."""
     if market_scope == "Italia":
         return [("it", "it", "Italia")]
     if market_scope == "Europa":
@@ -318,29 +298,29 @@ def get_market_configs(market_scope: str) -> List[Tuple[str, str, str]]:
     ]
 
 
-def get_site_queries(base_query: str, store_filter: str) -> List[str]:
-    """Costruisce query mirate anche su store specifici."""
+def get_search_queries(base_query: str, store_filter: str, gl: str) -> List[str]:
     q = base_query.strip()
     s = store_filter.strip()
-    if not s:
-        return [q]
-    s_clean = re.sub(r"\s+", "", s.lower())
-    site_map = {
-        "mediaworld": "mediaworld.it",
-        "amazon": "amazon.it",
-        "unieuro": "unieuro.it",
-        "euronics": "euronics.it",
-        "trony": "trony.it",
-        "apple": "apple.com/it",
-    }
-    domain = site_map.get(s_clean)
-    if domain:
-        return [f"{q} {s}", f"site:{domain} {q}"]
-    return [f"{q} {s}"]
+    if s:
+        s_clean = re.sub(r"\s+", "", s.lower())
+        site_map = {
+            "mediaworld": "mediaworld.it",
+            "amazon": "amazon.it",
+            "unieuro": "unieuro.it",
+            "euronics": "euronics.it",
+            "trony": "trony.it",
+            "apple": "apple.com/it",
+        }
+        domain = site_map.get(s_clean)
+        return [f"site:{domain} {q}", f"{q} {s}"] if domain else [f"{q} {s}"]
+
+    if gl == "it":
+        joined_sites = " OR ".join(f"site:{d}" for d in ITALIAN_TECH_DOMAINS[:4])
+        return [q, f"({joined_sites}) {q}"]
+    return [q]
 
 
 def get_demo_offers(query: str, market_scope: str) -> List[Dict[str, Any]]:
-    """Dati dimostrativi per testare la UI senza API."""
     base_name = query.strip() or "Apple iPhone 16 256GB"
     if market_scope == "Italia":
         return [
@@ -472,9 +452,7 @@ def search_top_three_offers(
     exclude_contracts: bool = True,
     strict_match: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Cerca offerte reali acquistabili (Google Shopping + schede prodotto Web con prezzo verificato)."""
     markets = get_market_configs(market_scope)
-    search_queries = get_site_queries(query, store_filter)
     num_per_market = 35 if market_scope == "Italia" else 25
 
     tokens = tokenize_query(query)
@@ -489,8 +467,9 @@ def search_top_three_offers(
     seen_keys: Set[Tuple[str, str, float]] = set()
 
     for gl, hl, market_label in markets:
+        search_queries = get_search_queries(query, store_filter, gl)
         for q_str in search_queries:
-            # 1) Google Shopping (fonti e-commerce reali)
+            # 1) Google Shopping (solo offerte con link diretto allo store)
             shop_params = {
                 "engine": "google_shopping",
                 "q": q_str,
@@ -509,6 +488,11 @@ def search_top_three_offers(
                 title = (item.get("title") or "").strip()
                 if not title:
                     continue
+
+                offer_url = extract_direct_store_url(item)
+                if not offer_url:
+                    continue
+
                 raw_price = item.get("extracted_price") or item.get("price")
                 price_num = parse_price(raw_price)
                 if price_num is None or price_num <= 0:
@@ -518,11 +502,14 @@ def search_top_three_offers(
                 if max_price is not None and max_price > 0 and price_num > max_price:
                     continue
 
-                store_name = (item.get("source") or item.get("seller") or "Store online").strip()
-                if store_filter.strip() and store_filter.strip().lower() not in store_name.lower():
+                store_name = (item.get("source") or item.get("seller") or "").strip()
+                if not store_name:
+                    m_dom = re.search(r"https?://(?:www\.)?([^/]+)", offer_url)
+                    store_name = m_dom.group(1) if m_dom else "Store"
+
+                if store_filter.strip() and store_filter.strip().lower() not in store_name.lower() and store_filter.strip().lower() not in offer_url.lower():
                     continue
 
-                offer_url = build_reliable_offer_link(item, title, store_name, gl)
                 if is_editorial_or_carrier_site(offer_url, store_name, exclude_contracts):
                     continue
 
@@ -561,7 +548,7 @@ def search_top_three_offers(
                     }
                 )
 
-            # 2) Risultati Web Google: solo pagine e-commerce con rich_snippet price strutturato
+            # 2) Risultati Web diretti (pagine prodotto con prezzo strutturato rich_snippet)
             web_params = {
                 "engine": "google",
                 "q": q_str,
@@ -580,10 +567,9 @@ def search_top_three_offers(
                 title = (org.get("title") or "").strip()
                 snippet = (org.get("snippet") or "").strip()
                 org_link = sanitize_url(org.get("link"))
-                if not title or not org_link:
+                if not title or not org_link or "google." in org_link.lower():
                     continue
 
-                # Usa SOLO il prezzo strutturato rich_snippet per evitare prezzi errati pescati dal testo di articoli/blog
                 rich_price = (
                     org.get("rich_snippet", {})
                     .get("top", {})
@@ -634,7 +620,7 @@ def search_top_three_offers(
                         "market_label": market_label,
                         "price_num": price_num,
                         "price_display": format_amount(price_num, currency_sym),
-                        "delivery": "Scheda E-commerce",
+                        "delivery": "Link diretto store",
                         "link": org_link,
                         "thumbnail": sanitize_url(org.get("thumbnail")),
                         "tier": tier,
@@ -661,7 +647,7 @@ def search_top_three_offers(
 # --- Interfaccia principale ---
 st.title("🛒 Tech Price Finder — Top 3 Migliori Prezzi")
 st.caption(
-    "Individua le 3 offerte reali più competitive su store verificati, dando priorità al modello esatto."
+    "Individua le 3 offerte reali più competitive con link diretto allo store, dando priorità al modello esatto."
 )
 
 secret_key = ""
@@ -751,7 +737,7 @@ if search_clicked or quick_query:
                 if not use_demo and not secret_key:
                     st.info("Chiave SERPAPI_API_KEY non trovata nei Secrets: sto mostrando risultati Demo.")
             else:
-                with st.spinner(f"Sto cercando su {market_scope} le migliori offerte per '{active_query}'..."):
+                with st.spinner(f"Sto cercando su {market_scope} le migliori offerte con link diretto per '{active_query}'..."):
                     top_three = search_top_three_offers(
                         query=active_query,
                         api_key=secret_key,
@@ -766,7 +752,7 @@ if search_clicked or quick_query:
 
             if not top_three:
                 st.info(
-                    "Nessuna offerta diretta trovata con questi filtri. Prova a modificare il sito, il prezzo minimo o il nome del modello."
+                    "Nessuna offerta con link diretto trovata con questi filtri. Prova a modificare il sito, il prezzo minimo o il nome del modello."
                 )
             else:
                 st.subheader(f"Top {len(top_three)} risultati ({market_scope}) per: {active_query}")
@@ -811,7 +797,7 @@ if search_clicked or quick_query:
                             st.markdown("</div>", unsafe_allow_html=True)
                             st.markdown("</div>", unsafe_allow_html=True)
 
-                        offer_url = sanitize_url(offer.get("link"))
+                        offer_url = extract_direct_store_url(offer)
                         if offer_url:
                             st.link_button("Vai all'offerta", offer_url, use_container_width=True)
                             st.markdown(
