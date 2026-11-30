@@ -1,5 +1,6 @@
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote_plus
 import requests
 import streamlit as st
 
@@ -22,6 +23,10 @@ st.markdown(
             flex-direction: column;
             justify-content: space-between;
         }
+        .offer-top {
+            display: flex;
+            flex-direction: column;
+        }
         .offer-img-wrap {
             width: 100%;
             height: 220px;
@@ -38,11 +43,26 @@ st.markdown(
             height: 100%;
             object-fit: contain;
         }
+        .offer-title {
+            font-weight: 700;
+            font-size: 1rem;
+            line-height: 1.35;
+            min-height: 2.7rem;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+        .offer-bottom {
+            display: flex;
+            flex-direction: column;
+            margin-top: 8px;
+        }
         .price-tag {
             font-size: 1.65rem;
             font-weight: 800;
             color: #00b894;
-            margin: 8px 0 12px 0;
+            margin: 6px 0 6px 0;
         }
         .store-badge {
             display: inline-block;
@@ -53,11 +73,21 @@ st.markdown(
             background: rgba(0, 184, 148, 0.14);
             color: #00b894;
             margin-bottom: 4px;
+            width: fit-content;
         }
         .muted-meta {
             font-size: 0.85rem;
             opacity: 0.75;
-            margin-bottom: 10px;
+            min-height: 1.3rem;
+            margin-bottom: 8px;
+        }
+        /* Allinea i pulsanti Streamlit in fondo a ciascuna colonna */
+        div[data-testid="stVerticalBlock"] > div[data-testid="stVerticalBlockBorderWrapper"],
+        div[data-testid="column"] > div[data-testid="stVerticalBlock"] {
+            height: 100%;
+        }
+        div[data-testid="column"] > div[data-testid="stVerticalBlock"] > div:last-child {
+            margin-top: auto;
         }
     </style>
     """,
@@ -121,6 +151,27 @@ def format_amount(amount: Optional[float], symbol: str = "€", fallback_text: s
     return f"{symbol}{amount:,.2f}"
 
 
+def build_reliable_offer_link(item: Dict[str, Any], title: str, store_name: str, gl: str) -> str:
+    """Seleziona un link diretto valido evitando pagine scheda Google scadute/non disponibili."""
+    candidates = [
+        str(item.get("link") or "").strip(),
+        str(item.get("product_link") or "").strip(),
+        str(item.get("offers_link") or "").strip(),
+    ]
+    for url in candidates:
+        if not url.startswith(("http://", "https://")):
+            continue
+        lower_url = url.lower()
+        # Evita link interni di Google Shopping che spesso mostrano "dettagli non disponibili"
+        if "google.com/shopping/product" in lower_url or "google.it/shopping/product" in lower_url:
+            continue
+        return url
+
+    search_terms = f"{title} {store_name}".strip()
+    domain = "google.it" if gl == "it" else "google.com"
+    return f"https://www.{domain}/search?q={quote_plus(search_terms)}"
+
+
 def tokenize_query(query: str) -> List[str]:
     """Estrae parole significative (minimo 2 caratteri) per verificare la pertinenza."""
     raw_tokens = re.findall(r"[a-z0-9àèéìòù\"”]+", query.lower())
@@ -145,7 +196,6 @@ def get_market_configs(market_scope: str) -> List[Tuple[str, str, str]]:
             ("fr", "fr", "Francia"),
             ("es", "es", "Spagna"),
         ]
-    # Mondo
     return [
         ("it", "it", "Italia"),
         ("de", "de", "Germania"),
@@ -180,7 +230,7 @@ def get_demo_offers(query: str, market_scope: str) -> List[Dict[str, Any]]:
                 "thumbnail": "",
             },
             {
-                "title": f"{base_name} Wi-Fi 128GB",
+                "title": f"{base_name} Wi-Fi 128GB Edizione Speciale Nero Siderale con Consegna Rapida",
                 "store": "Unieuro",
                 "market_label": "Italia",
                 "price_num": 769.00,
@@ -213,7 +263,7 @@ def get_demo_offers(query: str, market_scope: str) -> List[Dict[str, Any]]:
                 "thumbnail": "",
             },
             {
-                "title": f"{base_name} Wi-Fi 128GB",
+                "title": f"{base_name} Wi-Fi 128GB Edizione Europea",
                 "store": "Fnac",
                 "market_label": "Francia",
                 "price_num": 749.00,
@@ -245,7 +295,7 @@ def get_demo_offers(query: str, market_scope: str) -> List[Dict[str, Any]]:
             "thumbnail": "",
         },
         {
-            "title": f"{base_name} Wi-Fi 128GB",
+            "title": f"{base_name} Wi-Fi 128GB Modello Internazionale",
             "store": "Amazon.it",
             "market_label": "Italia",
             "price_num": 739.00,
@@ -352,7 +402,7 @@ def search_top_three_offers(
                         str(item.get("price") or "N/D"),
                     ),
                     "delivery": (item.get("delivery") or "").strip(),
-                    "link": (item.get("link") or item.get("product_link") or "").strip(),
+                    "link": build_reliable_offer_link(item, title, store_name, gl),
                     "thumbnail": (item.get("thumbnail") or "").strip(),
                     "score": score,
                 }
@@ -475,39 +525,44 @@ if search_clicked or quick_query:
 
                 for idx, (col, offer) in enumerate(zip(cols, top_three), start=1):
                     with col:
-                        st.markdown('<div class="offer-card">', unsafe_allow_html=True)
-                        st.markdown("<div>", unsafe_allow_html=True)
-                        st.markdown(
-                            f'<span class="store-badge">#{idx} • {offer["store"]} • {offer["market_label"]}</span>',
-                            unsafe_allow_html=True,
-                        )
-                        if offer.get("thumbnail"):
+                        with st.container():
+                            st.markdown('<div class="offer-card">', unsafe_allow_html=True)
+                            st.markdown('<div class="offer-top">', unsafe_allow_html=True)
                             st.markdown(
-                                f'<div class="offer-img-wrap"><img src="{offer["thumbnail"]}" alt="{offer["title"]}" /></div>',
+                                f'<span class="store-badge">#{idx} • {offer["store"]} • {offer["market_label"]}</span>',
                                 unsafe_allow_html=True,
                             )
-                        else:
+                            if offer.get("thumbnail"):
+                                st.markdown(
+                                    f'<div class="offer-img-wrap"><img src="{offer["thumbnail"]}" alt="{offer["title"]}" /></div>',
+                                    unsafe_allow_html=True,
+                                )
+                            else:
+                                st.markdown(
+                                    '<div class="offer-img-wrap"><span class="muted-meta">Nessuna anteprima</span></div>',
+                                    unsafe_allow_html=True,
+                                )
                             st.markdown(
-                                '<div class="offer-img-wrap"><span class="muted-meta">Nessuna anteprima</span></div>',
+                                f'<div class="offer-title" title="{offer["title"]}">{offer["title"]}</div>',
                                 unsafe_allow_html=True,
                             )
-                        st.markdown(f"**{offer['title']}**")
-                        st.markdown("</div>", unsafe_allow_html=True)
+                            st.markdown("</div>", unsafe_allow_html=True)
 
-                        st.markdown("<div>", unsafe_allow_html=True)
-                        st.markdown(
-                            f'<div class="price-tag">{offer["price_display"]}</div>',
-                            unsafe_allow_html=True,
-                        )
-                        if offer.get("delivery"):
+                            st.markdown('<div class="offer-bottom">', unsafe_allow_html=True)
                             st.markdown(
-                                f'<div class="muted-meta">🚚 {offer["delivery"]}</div>',
+                                f'<div class="price-tag">{offer["price_display"]}</div>',
                                 unsafe_allow_html=True,
                             )
+                            delivery_txt = f"🚚 {offer['delivery']}" if offer.get("delivery") else "&nbsp;"
+                            st.markdown(
+                                f'<div class="muted-meta">{delivery_txt}</div>',
+                                unsafe_allow_html=True,
+                            )
+                            st.markdown("</div>", unsafe_allow_html=True)
+                            st.markdown("</div>", unsafe_allow_html=True)
+
                         if offer.get("link"):
                             st.link_button("Vai all'offerta", offer["link"], use_container_width=True)
-                        st.markdown("</div>", unsafe_allow_html=True)
-                        st.markdown("</div>", unsafe_allow_html=True)
 
         except requests.HTTPError as http_err:
             st.error(f"Errore HTTP durante la ricerca: {http_err}")
