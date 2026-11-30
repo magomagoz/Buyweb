@@ -128,6 +128,12 @@ ITALIAN_TECH_DOMAINS: List[str] = [
 ]
 
 
+def clean_query_text(query: str) -> str:
+    """Normalizza caratteri tipografici e spazi superflui nella query."""
+    q = query.replace("“", '"').replace("”", '"').replace("’", "'")
+    return re.sub(r"\s+", " ", q).strip()
+
+
 def parse_price(raw_price: Any) -> Optional[float]:
     if raw_price is None:
         return None
@@ -299,8 +305,8 @@ def get_market_configs(market_scope: str) -> List[Tuple[str, str, str]]:
 
 
 def get_search_queries(base_query: str, store_filter: str, gl: str) -> List[str]:
-    q = base_query.strip()
-    s = store_filter.strip()
+    q = clean_query_text(base_query)
+    s = clean_query_text(store_filter)
     if s:
         s_clean = re.sub(r"\s+", "", s.lower())
         site_map = {
@@ -320,8 +326,21 @@ def get_search_queries(base_query: str, store_filter: str, gl: str) -> List[str]
     return [q]
 
 
+def safe_serpapi_get(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Esegue la chiamata a SerpApi senza far crashare l'intera ricerca se una query non ha risultati."""
+    resp = requests.get("https://serpapi.com/search.json", params=params, timeout=25)
+    resp.raise_for_status()
+    payload = resp.json()
+    if "error" in payload:
+        err_msg = str(payload["error"])
+        if "hasn't returned any results" in err_msg.lower() or "no results" in err_msg.lower():
+            return {}
+        raise RuntimeError(err_msg)
+    return payload
+
+
 def get_demo_offers(query: str, market_scope: str) -> List[Dict[str, Any]]:
-    base_name = query.strip() or "Apple iPhone 16 256GB"
+    base_name = clean_query_text(query) or "Apple iPhone 16 256GB"
     if market_scope == "Italia":
         return [
             {
@@ -452,10 +471,11 @@ def search_top_three_offers(
     exclude_contracts: bool = True,
     strict_match: bool = True,
 ) -> List[Dict[str, Any]]:
+    cleaned_q = clean_query_text(query)
     markets = get_market_configs(market_scope)
     num_per_market = 35 if market_scope == "Italia" else 25
 
-    tokens = tokenize_query(query)
+    tokens = tokenize_query(cleaned_q)
     accessory_words = {
         "cover", "custodia", "case", "pellicola", "vetro", "supporto", "stand",
         "cavo", "caricatore", "alimentatore", "adattatore", "pennino", "pencil",
@@ -467,9 +487,9 @@ def search_top_three_offers(
     seen_keys: Set[Tuple[str, str, float]] = set()
 
     for gl, hl, market_label in markets:
-        search_queries = get_search_queries(query, store_filter, gl)
+        search_queries = get_search_queries(cleaned_q, store_filter, gl)
         for q_str in search_queries:
-            # 1) Google Shopping (solo offerte con link diretto allo store)
+            # 1) Google Shopping
             shop_params = {
                 "engine": "google_shopping",
                 "q": q_str,
@@ -478,11 +498,7 @@ def search_top_three_offers(
                 "hl": hl,
                 "num": num_per_market,
             }
-            resp_shop = requests.get("https://serpapi.com/search.json", params=shop_params, timeout=25)
-            resp_shop.raise_for_status()
-            payload_shop = resp_shop.json()
-            if "error" in payload_shop:
-                raise RuntimeError(payload_shop["error"])
+            payload_shop = safe_serpapi_get(shop_params)
 
             for item in (payload_shop.get("shopping_results") or []):
                 title = (item.get("title") or "").strip()
@@ -507,7 +523,11 @@ def search_top_three_offers(
                     m_dom = re.search(r"https?://(?:www\.)?([^/]+)", offer_url)
                     store_name = m_dom.group(1) if m_dom else "Store"
 
-                if store_filter.strip() and store_filter.strip().lower() not in store_name.lower() and store_filter.strip().lower() not in offer_url.lower():
+                if (
+                    store_filter.strip()
+                    and store_filter.strip().lower() not in store_name.lower()
+                    and store_filter.strip().lower() not in offer_url.lower()
+                ):
                     continue
 
                 if is_editorial_or_carrier_site(offer_url, store_name, exclude_contracts):
@@ -548,7 +568,7 @@ def search_top_three_offers(
                     }
                 )
 
-            # 2) Risultati Web diretti (pagine prodotto con prezzo strutturato rich_snippet)
+            # 2) Risultati Web diretti con prezzo strutturato rich_snippet
             web_params = {
                 "engine": "google",
                 "q": q_str,
@@ -557,11 +577,7 @@ def search_top_three_offers(
                 "hl": hl,
                 "num": 15,
             }
-            resp_web = requests.get("https://serpapi.com/search.json", params=web_params, timeout=25)
-            resp_web.raise_for_status()
-            payload_web = resp_web.json()
-            if "error" in payload_web:
-                raise RuntimeError(payload_web["error"])
+            payload_web = safe_serpapi_get(web_params)
 
             for org in (payload_web.get("organic_results") or []):
                 title = (org.get("title") or "").strip()
@@ -718,7 +734,7 @@ if ex2.button("iPad 11” nero", use_container_width=True):
 if ex3.button("iPhone 16 Pro 256GB", use_container_width=True):
     quick_query = "iPhone 16 Pro 256GB"
 
-active_query = quick_query or (device_query.strip() if (search_clicked or device_query.strip()) else "")
+active_query = clean_query_text(quick_query or (device_query if (search_clicked or device_query.strip()) else ""))
 
 if search_clicked or quick_query:
     if not active_query:
