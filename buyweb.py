@@ -1,5 +1,5 @@
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import requests
 import streamlit as st
 
@@ -46,13 +46,22 @@ st.markdown(
 
 
 def parse_price(raw_price: Any) -> Optional[float]:
-    """Estrae un valore numerico float da stringhe come '€ 759,00' o '759.99 EUR'."""
+    """Estrae un valore numerico float da stringhe come '€ 759,00', '$799.00' o '759.99 EUR'."""
     if raw_price is None:
         return None
     if isinstance(raw_price, (int, float)):
         return float(raw_price)
 
-    cleaned = str(raw_price).replace("\u20ac", "").replace("EUR", "").strip()
+    cleaned = (
+        str(raw_price)
+        .replace("\u20ac", "")
+        .replace("$", "")
+        .replace("£", "")
+        .replace("EUR", "")
+        .replace("USD", "")
+        .replace("GBP", "")
+        .strip()
+    )
     if "," in cleaned and "." in cleaned:
         if cleaned.rfind(",") > cleaned.rfind("."):
             cleaned = cleaned.replace(".", "").replace(",", ".")
@@ -70,12 +79,26 @@ def parse_price(raw_price: Any) -> Optional[float]:
         return None
 
 
-def format_eur(amount: Optional[float], fallback_text: str = "N/D") -> str:
-    """Formatta un importo in stile europeo (€ 759,00)."""
+def detect_currency_symbol(raw_price: Any, gl: str) -> str:
+    """Rileva il simbolo o la valuta dal prezzo grezzo o dal mercato."""
+    text = str(raw_price or "")
+    if "€" in text or "EUR" in text.upper():
+        return "€"
+    if "$" in text or "USD" in text.upper():
+        return "$"
+    if "£" in text or "GBP" in text.upper():
+        return "£"
+    return {"it": "€", "de": "€", "fr": "€", "es": "€", "uk": "£", "us": "$"}.get(gl, "€")
+
+
+def format_amount(amount: Optional[float], symbol: str = "€", fallback_text: str = "N/D") -> str:
+    """Formatta un importo numerico con il simbolo di valuta."""
     if amount is None:
         return fallback_text
-    formatted = f"{amount:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-    return f"€ {formatted}"
+    if symbol == "€":
+        formatted = f"{amount:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        return f"€ {formatted}"
+    return f"{symbol}{amount:,.2f}"
 
 
 def tokenize_query(query: str) -> List[str]:
@@ -91,35 +114,124 @@ def relevance_score(title: str, query_tokens: List[str]) -> int:
     return sum(1 for tok in query_tokens if tok in t_lower)
 
 
-def get_demo_offers(query: str) -> List[Dict[str, Any]]:
+def get_market_configs(market_scope: str) -> List[Tuple[str, str, str]]:
+    """Restituisce le tuple (gl, hl, etichetta_mercato) per la scope selezionata."""
+    if market_scope == "Italia":
+        return [("it", "it", "Italia")]
+    if market_scope == "Europa":
+        return [
+            ("it", "it", "Italia"),
+            ("de", "de", "Germania"),
+            ("fr", "fr", "Francia"),
+            ("es", "es", "Spagna"),
+        ]
+    # Mondo
+    return [
+        ("it", "it", "Italia"),
+        ("de", "de", "Germania"),
+        ("uk", "en", "Regno Unito"),
+        ("us", "en", "Stati Uniti"),
+    ]
+
+
+def get_demo_offers(query: str, market_scope: str) -> List[Dict[str, Any]]:
     """Dati dimostrativi per testare la UI senza API."""
     base_name = query.strip() or "Apple iPad mini A20 Pro"
+    if market_scope == "Italia":
+        return [
+            {
+                "title": f"{base_name} Wi-Fi 128GB",
+                "store": "Amazon.it",
+                "market_label": "Italia",
+                "price_num": 739.00,
+                "price_display": "€ 739,00",
+                "delivery": "Spedizione gratuita",
+                "link": "https://www.amazon.it",
+                "thumbnail": "",
+            },
+            {
+                "title": f"{base_name} Wi-Fi 128GB",
+                "store": "MediaWorld",
+                "market_label": "Italia",
+                "price_num": 759.00,
+                "price_display": "€ 759,00",
+                "delivery": "Ritiro o consegna",
+                "link": "https://www.mediaworld.it",
+                "thumbnail": "",
+            },
+            {
+                "title": f"{base_name} Wi-Fi 128GB",
+                "store": "Unieuro",
+                "market_label": "Italia",
+                "price_num": 769.00,
+                "price_display": "€ 769,00",
+                "delivery": "Disponibile online",
+                "link": "https://www.unieuro.it",
+                "thumbnail": "",
+            },
+        ]
+    if market_scope == "Europa":
+        return [
+            {
+                "title": f"{base_name} Wi-Fi 128GB",
+                "store": "Amazon.de",
+                "market_label": "Germania",
+                "price_num": 719.00,
+                "price_display": "€ 719,00",
+                "delivery": "Spedizione UE",
+                "link": "https://www.amazon.de",
+                "thumbnail": "",
+            },
+            {
+                "title": f"{base_name} Wi-Fi 128GB",
+                "store": "Amazon.it",
+                "market_label": "Italia",
+                "price_num": 739.00,
+                "price_display": "€ 739,00",
+                "delivery": "Spedizione gratuita",
+                "link": "https://www.amazon.it",
+                "thumbnail": "",
+            },
+            {
+                "title": f"{base_name} Wi-Fi 128GB",
+                "store": "Fnac",
+                "market_label": "Francia",
+                "price_num": 749.00,
+                "price_display": "€ 749,00",
+                "delivery": "Consegna UE",
+                "link": "https://www.fnac.com",
+                "thumbnail": "",
+            },
+        ]
     return [
         {
             "title": f"{base_name} Wi-Fi 128GB",
+            "store": "Best Buy",
+            "market_label": "Stati Uniti",
+            "price_num": 699.00,
+            "price_display": "$699.00",
+            "delivery": "US Store",
+            "link": "https://www.bestbuy.com",
+            "thumbnail": "",
+        },
+        {
+            "title": f"{base_name} Wi-Fi 128GB",
+            "store": "Amazon.de",
+            "market_label": "Germania",
+            "price_num": 719.00,
+            "price_display": "€ 719,00",
+            "delivery": "EU Store",
+            "link": "https://www.amazon.de",
+            "thumbnail": "",
+        },
+        {
+            "title": f"{base_name} Wi-Fi 128GB",
             "store": "Amazon.it",
+            "market_label": "Italia",
             "price_num": 739.00,
             "price_display": "€ 739,00",
-            "delivery": "Spedizione gratuita",
+            "delivery": "IT Store",
             "link": "https://www.amazon.it",
-            "thumbnail": "",
-        },
-        {
-            "title": f"{base_name} Wi-Fi 128GB",
-            "store": "Apple Store",
-            "price_num": 759.00,
-            "price_display": "€ 759,00",
-            "delivery": "Spedizione gratuita",
-            "link": "https://www.apple.com/it",
-            "thumbnail": "",
-        },
-        {
-            "title": f"{base_name} Wi-Fi 128GB",
-            "store": "MediaWorld",
-            "price_num": 759.00,
-            "price_display": "€ 759,00",
-            "delivery": "Ritiro o consegna",
-            "link": "https://www.mediaworld.it",
             "thumbnail": "",
         },
     ]
@@ -129,36 +241,21 @@ def get_demo_offers(query: str) -> List[Dict[str, Any]]:
 def search_top_three_offers(
     query: str,
     api_key: str,
-    gl: str = "it",
-    hl: str = "it",
+    market_scope: str = "Italia",
     store_filter: str = "",
     min_price: Optional[float] = None,
     max_price: Optional[float] = None,
     exclude_accessories: bool = True,
     strict_match: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Cerca tramite SerpApi (Google Shopping) filtrando i risultati davvero pertinenti."""
+    """Cerca tramite SerpApi (Google Shopping) su Italia, Europa o Mondo."""
     effective_query = query.strip()
     if store_filter.strip():
         effective_query = f"{effective_query} {store_filter.strip()}"
 
-    params = {
-        "engine": "google_shopping",
-        "q": effective_query,
-        "api_key": api_key,
-        "gl": gl,
-        "hl": hl,
-        "num": 40,
-    }
+    markets = get_market_configs(market_scope)
+    num_per_market = 30 if market_scope == "Italia" else 20
 
-    response = requests.get("https://serpapi.com/search.json", params=params, timeout=25)
-    response.raise_for_status()
-    payload = response.json()
-
-    if "error" in payload:
-        raise RuntimeError(payload["error"])
-
-    raw_items = payload.get("shopping_results") or []
     tokens = tokenize_query(query)
     accessory_words = {
         "cover", "custodia", "case", "pellicola", "vetro", "supporto", "stand",
@@ -168,49 +265,79 @@ def search_top_three_offers(
     }
 
     candidates: List[Dict[str, Any]] = []
+    seen_keys = set()
 
-    for item in raw_items:
-        title = (item.get("title") or "").strip()
-        if not title:
-            continue
+    for gl, hl, market_label in markets:
+        params = {
+            "engine": "google_shopping",
+            "q": effective_query,
+            "api_key": api_key,
+            "gl": gl,
+            "hl": hl,
+            "num": num_per_market,
+        }
 
-        price_num = parse_price(item.get("extracted_price") or item.get("price"))
-        if price_num is None or price_num <= 0:
-            continue
-        if min_price is not None and min_price > 0 and price_num < min_price:
-            continue
-        if max_price is not None and max_price > 0 and price_num > max_price:
-            continue
+        response = requests.get("https://serpapi.com/search.json", params=params, timeout=25)
+        response.raise_for_status()
+        payload = response.json()
 
-        store_name = (item.get("source") or item.get("seller") or "Store online").strip()
-        if store_filter.strip() and store_filter.strip().lower() not in store_name.lower():
-            continue
+        if "error" in payload:
+            raise RuntimeError(payload["error"])
 
-        t_lower = title.lower()
-        if exclude_accessories and any(w in t_lower for w in accessory_words):
-            continue
+        raw_items = payload.get("shopping_results") or []
 
-        score = relevance_score(title, tokens)
-        if strict_match and tokens:
-            # Richiede almeno la metà dei token significativi (minimo 2 se disponibili)
-            required_hits = min(len(tokens), 2 if len(tokens) >= 2 else 1)
-            if score < required_hits:
+        for item in raw_items:
+            title = (item.get("title") or "").strip()
+            if not title:
                 continue
 
-        candidates.append(
-            {
-                "title": title,
-                "store": store_name,
-                "price_num": price_num,
-                "price_display": format_eur(price_num, str(item.get("price") or "N/D")),
-                "delivery": (item.get("delivery") or "").strip(),
-                "link": (item.get("link") or item.get("product_link") or "").strip(),
-                "thumbnail": (item.get("thumbnail") or "").strip(),
-                "score": score,
-            }
-        )
+            raw_price = item.get("extracted_price") or item.get("price")
+            price_num = parse_price(raw_price)
+            if price_num is None or price_num <= 0:
+                continue
+            if min_price is not None and min_price > 0 and price_num < min_price:
+                continue
+            if max_price is not None and max_price > 0 and price_num > max_price:
+                continue
 
-    # Ordina prima per pertinenza decrescente, poi per prezzo crescente
+            store_name = (item.get("source") or item.get("seller") or "Store online").strip()
+            if store_filter.strip() and store_filter.strip().lower() not in store_name.lower():
+                continue
+
+            t_lower = title.lower()
+            if exclude_accessories and any(w in t_lower for w in accessory_words):
+                continue
+
+            score = relevance_score(title, tokens)
+            if strict_match and tokens:
+                required_hits = min(len(tokens), 2 if len(tokens) >= 2 else 1)
+                if score < required_hits:
+                    continue
+
+            currency_sym = detect_currency_symbol(item.get("price") or raw_price, gl)
+            dedup_key = (title.lower(), store_name.lower(), round(price_num, 2))
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            candidates.append(
+                {
+                    "title": title,
+                    "store": store_name,
+                    "market_label": market_label,
+                    "price_num": price_num,
+                    "price_display": format_amount(
+                        price_num,
+                        currency_sym,
+                        str(item.get("price") or "N/D"),
+                    ),
+                    "delivery": (item.get("delivery") or "").strip(),
+                    "link": (item.get("link") or item.get("product_link") or "").strip(),
+                    "thumbnail": (item.get("thumbnail") or "").strip(),
+                    "score": score,
+                }
+            )
+
     candidates.sort(key=lambda x: (-x["score"], x["price_num"]))
     top_pool = candidates[:10]
     top_pool.sort(key=lambda x: x["price_num"])
@@ -220,7 +347,7 @@ def search_top_three_offers(
 # --- Interfaccia principale ---
 st.title("🛒 Tech Price Finder — Top 3 Migliori Prezzi")
 st.caption(
-    "Inserisci il device per individuare le 3 offerte reali più competitive, filtrando oggetti fuori tema o accessori."
+    "Inserisci il device per individuare le 3 offerte reali più competitive su Italia, Europa o Mondo."
 )
 
 secret_key = ""
@@ -231,6 +358,12 @@ except Exception:
 
 with st.sidebar:
     st.header("Impostazioni ricerca")
+    market_scope = st.radio(
+        "Mercato",
+        options=["Italia", "Europa", "Mondo"],
+        index=0,
+        help="Scegli se cercare solo in Italia, nei principali mercati europei o a livello globale.",
+    )
     api_key_input = st.text_input(
         "SerpApi API Key",
         value=secret_key,
@@ -254,18 +387,17 @@ with st.sidebar:
         placeholder="es. Amazon, MediaWorld, Unieuro",
     )
     min_budget = st.number_input(
-        "Prezzo minimo (€, 0 = nessun limite)",
+        "Prezzo minimo (0 = nessun limite)",
         min_value=0.0,
         step=50.0,
         value=100.0,
     )
     max_budget = st.number_input(
-        "Prezzo massimo (€, 0 = nessun limite)",
+        "Prezzo massimo (0 = nessun limite)",
         min_value=0.0,
         step=50.0,
         value=0.0,
     )
-    country_code = st.selectbox("Paese / Mercato", options=["it", "de", "fr", "es", "uk", "us"], index=0)
 
 col_input, col_btn = st.columns([4, 1], vertical_alignment="bottom")
 with col_input:
@@ -297,7 +429,7 @@ if search_clicked or quick_query:
         max_val = max_budget if max_budget > 0 else None
         try:
             if use_demo or not api_key_input.strip():
-                top_three = get_demo_offers(active_query)
+                top_three = get_demo_offers(active_query, market_scope)
                 if min_val is not None:
                     top_three = [o for o in top_three if o["price_num"] >= min_val]
                 if max_val is not None:
@@ -306,12 +438,11 @@ if search_clicked or quick_query:
                 if not use_demo and not api_key_input.strip():
                     st.info("Nessuna SerpApi API Key inserita: sto mostrando risultati Demo.")
             else:
-                with st.spinner(f"Sto cercando le migliori offerte per '{active_query}'..."):
+                with st.spinner(f"Sto cercando su {market_scope} le migliori offerte per '{active_query}'..."):
                     top_three = search_top_three_offers(
                         query=active_query,
                         api_key=api_key_input.strip(),
-                        gl=country_code,
-                        hl=country_code if country_code in {"it", "de", "fr", "es"} else "en",
+                        market_scope=market_scope,
                         store_filter=store_hint,
                         min_price=min_val,
                         max_price=max_val,
@@ -324,14 +455,14 @@ if search_clicked or quick_query:
                     "Nessun risultato coerente trovato con questi filtri. Prova ad allentare il 'Filtro pertinenza stretto' o ad abbassare il 'Prezzo minimo'."
                 )
             else:
-                st.subheader(f"Top {len(top_three)} risultati per: {active_query}")
+                st.subheader(f"Top {len(top_three)} risultati ({market_scope}) per: {active_query}")
                 cols = st.columns(len(top_three))
 
                 for idx, (col, offer) in enumerate(zip(cols, top_three), start=1):
                     with col:
                         st.markdown('<div class="offer-card">', unsafe_allow_html=True)
                         st.markdown(
-                            f'<span class="store-badge">#{idx} • {offer["store"]}</span>',
+                            f'<span class="store-badge">#{idx} • {offer["store"]} • {offer["market_label"]}</span>',
                             unsafe_allow_html=True,
                         )
                         if offer.get("thumbnail"):
