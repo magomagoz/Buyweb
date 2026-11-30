@@ -101,6 +101,18 @@ KNOWN_TECH_BRANDS: Set[str] = {
     "dyson", "bose", "jbl", "nintendo", "playstation", "xbox", "blackview",
 }
 
+REFURBISHED_KEYWORDS: Set[str] = {
+    "ricondizionato", "ricondizionati", "refurbished", "rinnovato", "renewed",
+    "reconditionné", "reconditionne", "wiederaufbereitet", "generalüberholt",
+    "reacondicionado", "back market", "backmarket", "swappie", "refurbed", "certideal",
+}
+
+USED_KEYWORDS: Set[str] = {
+    "usato", "usata", "usati", "seconda mano", "second hand", "secondhand",
+    "used", "pre-owned", "preowned", "occasion", "gebraucht", "segunda mano",
+    "subito.it", "wallapop", "vinted",
+}
+
 
 def clean_query_text(query: str) -> str:
     q = query.replace("“", '"').replace("”", '"').replace("’", "'")
@@ -237,6 +249,48 @@ def is_relevant_product(title: str, query_tokens: List[str], strict_match: bool)
     return (hits >= 1), hits
 
 
+def matches_condition(text_blob: str, condition: str) -> bool:
+    """Filtra il risultato in base alla condizione scelta: Nuovo, Ricondizionato, Usato o Tutti."""
+    if condition == "Tutti":
+        return True
+
+    low = text_blob.lower()
+    is_refurb = any(k in low for k in REFURBISHED_KEYWORDS) or bool(re.search(r"\bgrade\s*[abc]\b", low))
+    is_used = any(k in low for k in USED_KEYWORDS)
+
+    if condition == "Nuovo":
+        return not is_refurb and not is_used
+    if condition == "Ricondizionato":
+        return is_refurb
+    if condition == "Usato":
+        return is_used
+    return True
+
+
+def build_localized_query(base_query: str, condition: str, gl: str) -> str:
+    """Arricchisce la query di ricerca in base alla condizione scelta e alla lingua del mercato."""
+    if condition == "Ricondizionato":
+        term = {
+            "it": "ricondizionato",
+            "de": "refurbished",
+            "fr": "reconditionné",
+            "es": "reacondicionado",
+        }.get(gl, "refurbished")
+        return f"{base_query} {term}"
+    if condition == "Usato":
+        term = {
+            "it": "usato",
+            "de": "gebraucht",
+            "fr": "occasion",
+            "es": "segunda mano",
+        }.get(gl, "used")
+        return f"{base_query} {term}"
+    if condition == "Nuovo":
+        prefix = "acquista" if gl == "it" else "buy"
+        return f"{prefix} {base_query}"
+    return base_query
+
+
 def has_contract_or_subscription(text: str) -> bool:
     low = text.lower()
     patterns = [
@@ -283,38 +337,40 @@ def safe_serpapi_get(params: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
-def get_demo_offers(query: str, market_scope: str) -> List[Dict[str, Any]]:
+def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
     base_name = clean_query_text(query) or "Apple iPad mini"
+    cond_tag = "" if condition == "Tutti" else f" ({condition})"
+    factor = 1.0 if condition in {"Nuovo", "Tutti"} else (0.78 if condition == "Ricondizionato" else 0.65)
     return [
         {
-            "title": f"{base_name} 128GB Wi-Fi",
-            "store": "Amazon.de",
-            "market_label": "Germania",
-            "price_num": 549.00,
-            "price_display": "€ 549,00",
+            "title": f"{base_name} 128GB Wi-Fi{cond_tag}",
+            "store": "Amazon.de" if condition != "Usato" else "Subito.it",
+            "market_label": "Germania" if condition != "Usato" else "Italia",
+            "price_num": round(549.00 * factor, 2),
+            "price_display": format_amount(round(549.00 * factor, 2), "€"),
             "delivery": "Spedizione UE",
             "link": "https://www.amazon.de",
             "thumbnail": "",
             "hits": 3,
         },
         {
-            "title": f"{base_name} 128GB Wi-Fi",
-            "store": "Amazon.it",
+            "title": f"{base_name} 128GB Wi-Fi{cond_tag}",
+            "store": "Back Market" if condition == "Ricondizionato" else "Amazon.it",
             "market_label": "Italia",
-            "price_num": 569.00,
-            "price_display": "€ 569,00",
+            "price_num": round(569.00 * factor, 2),
+            "price_display": format_amount(round(569.00 * factor, 2), "€"),
             "delivery": "Spedizione gratuita",
             "link": "https://www.amazon.it",
             "thumbnail": "",
             "hits": 3,
         },
         {
-            "title": f"{base_name} 128GB Wi-Fi",
-            "store": "MediaWorld",
+            "title": f"{base_name} 128GB Wi-Fi{cond_tag}",
+            "store": "MediaWorld" if condition == "Nuovo" else "eBay",
             "market_label": "Italia",
-            "price_num": 589.00,
-            "price_display": "€ 589,00",
-            "delivery": "Ritiro o consegna",
+            "price_num": round(589.00 * factor, 2),
+            "price_display": format_amount(round(589.00 * factor, 2), "€"),
+            "delivery": "Disponibile online",
             "link": "https://www.mediaworld.it",
             "thumbnail": "",
             "hits": 3,
@@ -327,6 +383,7 @@ def search_top_three_offers(
     query: str,
     api_key: str,
     market_scope: str = "Europa",
+    condition: str = "Nuovo",
     store_filter: str = "",
     min_price: Optional[float] = None,
     max_price: Optional[float] = None,
@@ -334,7 +391,7 @@ def search_top_three_offers(
     exclude_contracts: bool = True,
     strict_match: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Cerca con Google Search (e risultati Shopping integrati) e restituisce i 3 prezzi più bassi."""
+    """Cerca con Google Search e restituisce i 3 prezzi più bassi filtrati per condizione."""
     cleaned_q = clean_query_text(query)
     if store_filter.strip():
         cleaned_q = f"{cleaned_q} {store_filter.strip()}"
@@ -346,17 +403,16 @@ def search_top_three_offers(
         "cover", "custodia", "case", "pellicola", "vetro", "supporto", "stand",
         "cavo", "caricatore", "alimentatore", "adattatore", "pennino", "pencil",
         "giocattolo", "bambini", "kids", "integratore", "zinco", "zinc", "compresse",
-        "ricondizionato", "refurbished", "usato",
     }
 
     candidates: List[Dict[str, Any]] = []
     seen_keys: Set[Tuple[str, str, float]] = set()
 
     for gl, hl, market_label in markets:
-        # Chiamata standard Google Search (restituisce sia organic_results sia shopping_results/inline_shopping)
+        localized_q = build_localized_query(cleaned_q, condition, gl)
         params = {
             "engine": "google",
-            "q": f"acquista {cleaned_q}" if gl == "it" else f"buy {cleaned_q}",
+            "q": localized_q,
             "api_key": api_key,
             "gl": gl,
             "hl": hl,
@@ -391,6 +447,8 @@ def search_top_three_offers(
             if exclude_accessories and any(w in t_lower for w in accessory_words):
                 continue
             if exclude_contracts and has_contract_or_subscription(f"{title} {store_name}"):
+                continue
+            if not matches_condition(f"{title} {store_name}", condition):
                 continue
 
             ok, hits = is_relevant_product(title, tokens, strict_match=strict_match)
@@ -459,6 +517,8 @@ def search_top_three_offers(
                 continue
             if exclude_contracts and has_contract_or_subscription(f"{title} {snippet} {source_label}"):
                 continue
+            if not matches_condition(f"{title} {snippet} {source_label} {org_link}", condition):
+                continue
 
             ok, hits = is_relevant_product(title, tokens, strict_match=strict_match)
             if not ok:
@@ -483,7 +543,6 @@ def search_top_three_offers(
                 }
             )
 
-    # Ordina dal prezzo più basso al più alto e restituisce i 3 migliori
     candidates.sort(key=lambda x: (x["price_num"], -x["hits"]))
     return candidates[:3]
 
@@ -508,6 +567,12 @@ with st.sidebar:
         index=1,  # Default: Europa
         help="Scegli se cercare solo in Italia, in Europa (default) o nel Mondo.",
     )
+    condition_choice = st.radio(
+        "Condizione",
+        options=["Nuovo", "Ricondizionato", "Usato", "Tutti"],
+        index=0,  # Default: Nuovo
+        help="Filtra tra prodotti nuovi, ricondizionati, usati oppure mostra tutte le condizioni.",
+    )
     use_demo = st.checkbox(
         "Usa modalità Demo (senza API key)",
         value=not bool(secret_key),
@@ -518,7 +583,7 @@ with st.sidebar:
         help="Mantiene i risultati coerenti con il modello cercato ed esclude brand concorrenti.",
     )
     no_accessories = st.checkbox(
-        "Escludi accessori e ricondizionati",
+        "Escludi accessori",
         value=True,
     )
     no_contracts = st.checkbox(
@@ -572,7 +637,7 @@ if search_clicked or quick_query:
         max_val = max_budget if max_budget > 0 else None
         try:
             if use_demo or not secret_key:
-                top_three = get_demo_offers(active_query, market_scope)
+                top_three = get_demo_offers(active_query, condition_choice)
                 if min_val is not None:
                     top_three = [o for o in top_three if o["price_num"] >= min_val]
                 if max_val is not None:
@@ -581,11 +646,14 @@ if search_clicked or quick_query:
                 if not use_demo and not secret_key:
                     st.info("Chiave SERPAPI_API_KEY non trovata nei Secrets: sto mostrando risultati Demo.")
             else:
-                with st.spinner(f"Sto cercando su Google Search ({market_scope}) per '{active_query}'..."):
+                with st.spinner(
+                    f"Sto cercando su Google Search ({market_scope} • {condition_choice}) per '{active_query}'..."
+                ):
                     top_three = search_top_three_offers(
                         query=active_query,
                         api_key=secret_key,
                         market_scope=market_scope,
+                        condition=condition_choice,
                         store_filter=store_hint,
                         min_price=min_val,
                         max_price=max_val,
@@ -596,10 +664,12 @@ if search_clicked or quick_query:
 
             if not top_three:
                 st.info(
-                    "Nessuna offerta trovata con questi filtri. Prova ad abbassare il 'Prezzo minimo' o a deselezionare 'Filtro pertinenza sul modello'."
+                    "Nessuna offerta trovata con questi filtri. Prova ad abbassare il 'Prezzo minimo', cambiare 'Condizione' o deselezionare 'Filtro pertinenza sul modello'."
                 )
             else:
-                st.subheader(f"Top {len(top_three)} offerte più basse ({market_scope}) per: {active_query}")
+                st.subheader(
+                    f"Top {len(top_three)} offerte più basse ({market_scope} • {condition_choice}) per: {active_query}"
+                )
                 cols = st.columns(len(top_three))
 
                 for idx, (col, offer) in enumerate(zip(cols, top_three), start=1):
