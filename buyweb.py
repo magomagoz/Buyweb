@@ -18,6 +18,25 @@ st.markdown(
             padding: 18px;
             background: rgba(255, 255, 255, 0.02);
             height: 100%;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+        }
+        .offer-img-wrap {
+            width: 100%;
+            height: 220px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 10px;
+            background: rgba(255, 255, 255, 0.04);
+            margin: 8px 0 12px 0;
+            overflow: hidden;
+        }
+        .offer-img-wrap img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
         }
         .price-tag {
             font-size: 1.65rem;
@@ -33,11 +52,12 @@ st.markdown(
             border-radius: 999px;
             background: rgba(0, 184, 148, 0.14);
             color: #00b894;
-            margin-bottom: 8px;
+            margin-bottom: 4px;
         }
         .muted-meta {
             font-size: 0.85rem;
             opacity: 0.75;
+            margin-bottom: 10px;
         }
     </style>
     """,
@@ -364,14 +384,9 @@ with st.sidebar:
         index=0,
         help="Scegli se cercare solo in Italia, nei principali mercati europei o a livello globale.",
     )
-    api_key_input = st.text_input(
-        "SerpApi API Key",
-        value=secret_key,
-        type="password",
-    )
     use_demo = st.checkbox(
         "Usa modalità Demo (senza API key)",
-        value=not bool(api_key_input),
+        value=not bool(secret_key),
     )
     strict_relevance = st.checkbox(
         "Filtro pertinenza stretto sul modello",
@@ -428,20 +443,20 @@ if search_clicked or quick_query:
         min_val = min_budget if min_budget > 0 else None
         max_val = max_budget if max_budget > 0 else None
         try:
-            if use_demo or not api_key_input.strip():
+            if use_demo or not secret_key:
                 top_three = get_demo_offers(active_query, market_scope)
                 if min_val is not None:
                     top_three = [o for o in top_three if o["price_num"] >= min_val]
                 if max_val is not None:
                     top_three = [o for o in top_three if o["price_num"] <= max_val]
                 top_three = top_three[:3]
-                if not use_demo and not api_key_input.strip():
-                    st.info("Nessuna SerpApi API Key inserita: sto mostrando risultati Demo.")
+                if not use_demo and not secret_key:
+                    st.info("Chiave SERPAPI_API_KEY non trovata nei Secrets: sto mostrando risultati Demo.")
             else:
                 with st.spinner(f"Sto cercando su {market_scope} le migliori offerte per '{active_query}'..."):
                     top_three = search_top_three_offers(
                         query=active_query,
-                        api_key=api_key_input.strip(),
+                        api_key=secret_key,
                         market_scope=market_scope,
                         store_filter=store_hint,
                         min_price=min_val,
@@ -461,13 +476,25 @@ if search_clicked or quick_query:
                 for idx, (col, offer) in enumerate(zip(cols, top_three), start=1):
                     with col:
                         st.markdown('<div class="offer-card">', unsafe_allow_html=True)
+                        st.markdown("<div>", unsafe_allow_html=True)
                         st.markdown(
                             f'<span class="store-badge">#{idx} • {offer["store"]} • {offer["market_label"]}</span>',
                             unsafe_allow_html=True,
                         )
                         if offer.get("thumbnail"):
-                            st.image(offer["thumbnail"], use_container_width=True)
+                            st.markdown(
+                                f'<div class="offer-img-wrap"><img src="{offer["thumbnail"]}" alt="{offer["title"]}" /></div>',
+                                unsafe_allow_html=True,
+                            )
+                        else:
+                            st.markdown(
+                                '<div class="offer-img-wrap"><span class="muted-meta">Nessuna anteprima</span></div>',
+                                unsafe_allow_html=True,
+                            )
                         st.markdown(f"**{offer['title']}**")
+                        st.markdown("</div>", unsafe_allow_html=True)
+
+                        st.markdown("<div>", unsafe_allow_html=True)
                         st.markdown(
                             f'<div class="price-tag">{offer["price_display"]}</div>',
                             unsafe_allow_html=True,
@@ -479,6 +506,7 @@ if search_clicked or quick_query:
                             )
                         if offer.get("link"):
                             st.link_button("Vai all'offerta", offer["link"], use_container_width=True)
+                        st.markdown("</div>", unsafe_allow_html=True)
                         st.markdown("</div>", unsafe_allow_html=True)
 
         except requests.HTTPError as http_err:
