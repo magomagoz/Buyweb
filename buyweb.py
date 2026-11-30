@@ -81,6 +81,12 @@ st.markdown(
             min-height: 1.3rem;
             margin-bottom: 8px;
         }
+        .direct-link-row {
+            margin-top: 6px;
+            font-size: 0.85rem;
+            text-align: center;
+            word-break: break-all;
+        }
         div[data-testid="stVerticalBlock"] > div[data-testid="stVerticalBlockBorderWrapper"],
         div[data-testid="column"] > div[data-testid="stVerticalBlock"] {
             height: 100%;
@@ -178,18 +184,28 @@ def format_amount(amount: Optional[float], symbol: str = "€", fallback_text: s
     return f"{symbol}{amount:,.2f}"
 
 
+def sanitize_url(raw_url: Any) -> str:
+    """Verifica che l'URL sia un link http/https valido e pulito."""
+    if not raw_url:
+        return ""
+    url = str(raw_url).strip()
+    if not url.startswith(("http://", "https://")):
+        return ""
+    return url
+
+
 def build_reliable_offer_link(item: Dict[str, Any], title: str, store_name: str, gl: str) -> str:
-    """Seleziona un link diretto valido evitando pagine scheda Google scadute/non disponibili."""
+    """Seleziona un link diretto valido evitando schede Google scadute o URL non validi."""
     candidates = [
-        str(item.get("link") or "").strip(),
-        str(item.get("product_link") or "").strip(),
-        str(item.get("offers_link") or "").strip(),
+        sanitize_url(item.get("link")),
+        sanitize_url(item.get("product_link")),
+        sanitize_url(item.get("offers_link")),
     ]
     for url in candidates:
-        if not url.startswith(("http://", "https://")):
+        if not url:
             continue
         lower_url = url.lower()
-        if "google.com/shopping/product" in lower_url or "google.it/shopping/product" in lower_url:
+        if "/shopping/product/" in lower_url and ("google.com" in lower_url or "google.it" in lower_url):
             continue
         return url
 
@@ -220,26 +236,27 @@ def classify_match_tier(title: str, query_tokens: List[str], strict_match: bool)
     if not query_tokens:
         return (1, 0)
 
-    query_brands = {tok for tok in query_tokens if tok in KNOWN_TECH_BRANDS}
-    # Se la query cerca iPhone/iPad/MacBook/Apple, esclude altri brand di smartphone/tablet
     apple_family = {"apple", "iphone", "ipad", "macbook", "imac", "airpods", "watch"}
     if query_tokens and (query_tokens[0] in apple_family or "iphone" in query_tokens or "ipad" in query_tokens):
-        conflicting_brands = (KNOWN_TECH_BRANDS - apple_family)
+        conflicting_brands = KNOWN_TECH_BRANDS - apple_family
         if any(re.search(rf"\b{re.escape(b)}\b", t_lower) for b in conflicting_brands):
             return (99, 0)
-    elif query_brands:
-        other_brands = KNOWN_TECH_BRANDS - query_brands
-        if any(re.search(rf"\b{re.escape(b)}\b", t_lower) for b in other_brands):
-            return (99, 0)
+    else:
+        query_brands = {tok for tok in query_tokens if tok in KNOWN_TECH_BRANDS}
+        if query_brands:
+            other_brands = KNOWN_TECH_BRANDS - query_brands
+            if any(re.search(rf"\b{re.escape(b)}\b", t_lower) for b in other_brands):
+                return (99, 0)
 
     hits = sum(1 for tok in query_tokens if tok in t_lower)
 
-    # Tier 1: tutti i token della query presenti nel titolo
     if hits == len(query_tokens):
         return (1, hits)
 
-    # Tier 2: almeno i token principali (es. brand/modello + numero/variante)
-    core_tokens = [tok for tok in query_tokens if tok not in {"128gb", "256gb", "512gb", "1tb", "pro", "max", "plus", "mini", "air"}]
+    core_tokens = [
+        tok for tok in query_tokens
+        if tok not in {"128gb", "256gb", "512gb", "1tb", "pro", "max", "plus", "mini", "air"}
+    ]
     core_hits = sum(1 for tok in core_tokens if tok in t_lower) if core_tokens else hits
     min_core_needed = max(1, len(core_tokens)) if len(core_tokens) <= 2 else max(2, len(core_tokens) - 1)
 
@@ -422,6 +439,7 @@ def search_top_three_offers(
     min_price: Optional[float] = None,
     max_price: Optional[float] = None,
     exclude_accessories: bool = True,
+    exclude_contracts: bool = True,
     strict_match: bool = True,
 ) -> List[Dict[str, Any]]:
     """Cerca su Google Shopping e su risultati web (inclusi store come MediaWorld, Amazon, ecc.)."""
@@ -436,13 +454,15 @@ def search_top_three_offers(
         "giocattolo", "bambini", "kids", "integratore", "zinco", "zinc", "compresse",
         "ricondizionato", "refurbished", "usato",
     }
+    contract_words = {
+        "vertrag", "handyvertrag", "tarif", "mobilfunk", "abbonamento", "contratto", "rate",
+    }
 
     candidates: List[Dict[str, Any]] = []
     seen_keys: Set[Tuple[str, str, float]] = set()
 
     for gl, hl, market_label in markets:
         for q_str in search_queries:
-            # 1) Google Shopping
             shop_params = {
                 "engine": "google_shopping",
                 "q": q_str,
@@ -477,6 +497,8 @@ def search_top_three_offers(
                 t_lower = title.lower()
                 if exclude_accessories and any(w in t_lower for w in accessory_words):
                     continue
+                if exclude_contracts and any(w in t_lower for w in contract_words):
+                    continue
 
                 tier, hits = classify_match_tier(title, tokens, strict_match=strict_match)
                 if tier == 99:
@@ -501,13 +523,12 @@ def search_top_three_offers(
                         ),
                         "delivery": (item.get("delivery") or "").strip(),
                         "link": build_reliable_offer_link(item, title, store_name, gl),
-                        "thumbnail": (item.get("thumbnail") or "").strip(),
+                        "thumbnail": sanitize_url(item.get("thumbnail")),
                         "tier": tier,
                         "hits": hits,
                     }
                 )
 
-            # 2) Risultati Web Google organici (include MediaWorld, Amazon, e-commerce esterni)
             web_params = {
                 "engine": "google",
                 "q": q_str,
@@ -545,19 +566,20 @@ def search_top_three_offers(
                     continue
 
                 source_label = (org.get("source") or "").strip()
+                org_link = sanitize_url(org.get("link"))
                 if not source_label:
-                    link_str = str(org.get("link") or "")
-                    m_dom = re.search(r"https?://(?:www\.)?([^/]+)", link_str)
+                    m_dom = re.search(r"https?://(?:www\.)?([^/]+)", org_link)
                     source_label = m_dom.group(1) if m_dom else "Web Store"
 
                 if store_filter.strip():
                     sf_low = store_filter.strip().lower()
-                    link_low = str(org.get("link") or "").lower()
-                    if sf_low not in source_label.lower() and sf_low not in link_low:
+                    if sf_low not in source_label.lower() and sf_low not in org_link.lower():
                         continue
 
                 combined_text = f"{title} {snippet}".lower()
                 if exclude_accessories and any(w in combined_text for w in accessory_words):
+                    continue
+                if exclude_contracts and any(w in combined_text for w in contract_words):
                     continue
 
                 tier, hits = classify_match_tier(title, tokens, strict_match=strict_match)
@@ -577,20 +599,17 @@ def search_top_three_offers(
                         "price_num": price_num,
                         "price_display": format_amount(price_num, currency_sym),
                         "delivery": "Risultato Web",
-                        "link": str(org.get("link") or "").strip() or build_reliable_offer_link(org, title, source_label, gl),
-                        "thumbnail": str(org.get("thumbnail") or "").strip(),
+                        "link": org_link or build_reliable_offer_link(org, title, source_label, gl),
+                        "thumbnail": sanitize_url(org.get("thumbnail")),
                         "tier": tier,
                         "hits": hits,
                     }
                 )
 
-    # Priorità assoluta al modello esatto (tier 1), poi varianti attinenti (tier 2), poi tier 3;
-    # all'interno della stessa fascia ordina per prezzo crescente
     selected: List[Dict[str, Any]] = []
     for target_tier in (1, 2, 3):
         tier_items = [c for c in candidates if c["tier"] == target_tier]
         tier_items.sort(key=lambda x: (-x["hits"], x["price_num"]))
-        # Se ci sono abbastanza risultati nella fascia, ordina per prezzo più basso
         if len(tier_items) >= 3 - len(selected):
             tier_items.sort(key=lambda x: x["price_num"])
         for item in tier_items:
@@ -634,6 +653,10 @@ with st.sidebar:
     )
     no_accessories = st.checkbox(
         "Escludi accessori, ricondizionati e oggetti fuori tema",
+        value=True,
+    )
+    no_contracts = st.checkbox(
+        "Escludi offerte con contratto / abbonamento",
         value=True,
     )
     store_hint = st.text_input(
@@ -701,6 +724,7 @@ if search_clicked or quick_query:
                         min_price=min_val,
                         max_price=max_val,
                         exclude_accessories=no_accessories,
+                        exclude_contracts=no_contracts,
                         strict_match=strict_relevance,
                     )
 
@@ -751,8 +775,13 @@ if search_clicked or quick_query:
                             st.markdown("</div>", unsafe_allow_html=True)
                             st.markdown("</div>", unsafe_allow_html=True)
 
-                        if offer.get("link"):
-                            st.link_button("Vai all'offerta", offer["link"], use_container_width=True)
+                        offer_url = sanitize_url(offer.get("link"))
+                        if offer_url:
+                            st.link_button("Vai all'offerta", offer_url, use_container_width=True)
+                            st.markdown(
+                                f'<div class="direct-link-row"><a href="{offer_url}" target="_blank" rel="noopener noreferrer">Apri link diretto</a></div>',
+                                unsafe_allow_html=True,
+                            )
 
         except requests.HTTPError as http_err:
             st.error(f"Errore HTTP durante la ricerca: {http_err}")
