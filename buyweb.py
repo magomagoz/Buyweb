@@ -101,6 +101,15 @@ KNOWN_TECH_BRANDS: Set[str] = {
     "dyson", "bose", "jbl", "nintendo", "playstation", "xbox", "blackview",
 }
 
+NON_STORE_DOMAINS: Set[str] = {
+    "ifun.de", "iphone-ticker.de", "macrumors.com", "9to5mac.com", "appleinsider.com",
+    "lesnumeriques.com", "hdblog.it", "tuttoandroid.net", "telefonino.net",
+    "wired.it", "wired.com", "theverge.com", "cnet.com", "techradar.com",
+    "tomshw.it", "hwupgrade.it", "gsmarena.com", "notebookcheck.net",
+    "frandroid.com", "01net.com", "xatakamovil.com", "xataka.com",
+    "chip.de", "computerbild.de", "netzwelt.de", "teltarif.de", "idealo.", "trovaprezzi.",
+}
+
 REFURBISHED_KEYWORDS: Set[str] = {
     "ricondizionato", "ricondizionati", "refurbished", "rinnovato", "renewed",
     "reconditionné", "reconditionne", "wiederaufbereitet", "generalüberholt",
@@ -152,26 +161,6 @@ def parse_price(raw_price: Any) -> Optional[float]:
         return None
 
 
-def extract_price_from_snippet(text: str, gl: str) -> Tuple[Optional[float], str]:
-    """Estrae un prezzo in valuta dal testo di uno snippet Google Search."""
-    if not text:
-        return None, "€"
-    patterns = [
-        r"(?:€|EUR)\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?",
-        r"\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?\s*(?:€|EUR)",
-        r"\$\s*\d{1,3}(?:,\d{3})*(?:\.\d{2})?",
-        r"£\s*\d{1,3}(?:,\d{3})*(?:\.\d{2})?",
-    ]
-    for pat in patterns:
-        match = re.search(pat, text, flags=re.IGNORECASE)
-        if match:
-            raw_str = match.group(0)
-            val = parse_price(raw_str)
-            if val is not None and val > 0:
-                return val, detect_currency_symbol(raw_str, gl)
-    return None, detect_currency_symbol(text, gl)
-
-
 def detect_currency_symbol(raw_price: Any, gl: str) -> str:
     text = str(raw_price or "")
     if "€" in text or "EUR" in text.upper():
@@ -200,7 +189,6 @@ def sanitize_url(raw_url: Any) -> str:
 
 
 def resolve_offer_url(item: Dict[str, Any], title: str, store_name: str, gl: str) -> str:
-    """Usa l'URL diretto se disponibile, altrimenti apre una ricerca Google mirata sul prodotto + store."""
     for key in ("link", "offers_link", "product_link"):
         url = sanitize_url(item.get(key))
         if not url:
@@ -215,17 +203,71 @@ def resolve_offer_url(item: Dict[str, Any], title: str, store_name: str, gl: str
     return f"https://www.{domain}/search?q={quote_plus(q)}"
 
 
+def is_installment_or_bnpl_price(text: str) -> bool:
+    """Rileva rate Klarna, PayPal 3 rate, Scalapay, Satispay o pagamenti mensili."""
+    low = text.lower()
+    bnpl_patterns = [
+        r"\b(?:per|in)\s*\d+\s*mesi\b",
+        r"\b\d+\s*rate\b",
+        r"\brata\s*(?:da|mensile)\b",
+        r"\b(?:klarna|scalapay|satispay|cofidis|findomestic|pagodil|clearpay|afterpay)\b",
+        r"\b(?:3x|4x|12x|24x)\s*sans\s*frais\b",
+        r"\b(?:monatliche?\s*rate|raten|finanzierung)\b",
+        r"\b(?:plazos|cuotas)\b",
+        r"\bo\s+paga\s+€",
+    ]
+    return any(re.search(p, low) for p in bnpl_patterns)
+
+
+def is_non_store_or_category_page(url: str, title: str, store_name: str) -> bool:
+    """Esclude blog/notizie e pagine di categoria multi-modello (es. '15 | 15 Plus | 15 Pro | 15 Pro Max')."""
+    low_url = url.lower()
+    low_title = title.lower()
+    low_store = store_name.lower()
+
+    if any(dom in low_url or dom.rstrip(".") in low_store for dom in NON_STORE_DOMAINS):
+        return True
+
+    # Pagine categoria con più modelli separati da "|"
+    if title.count("|") >= 2:
+        return True
+
+    # Rileva elenchi di più linee prodotto nello stesso titolo
+    if sum(1 for m in ("air", "pro", "mini", "plus") if re.search(rf"\b{m}\b", low_title)) >= 2:
+        # Eccezione legittima: "Pro Max" contiene sia "pro" che "max", ma non "plus" o "mini"
+        if not ("pro max" in low_title and "plus" not in low_title and "mini" not in low_title and "air" not in low_title):
+            return True
+
+    category_phrases = (
+        "acquisti online",
+        "cellulari usati",
+        "smartphone usati",
+        "al mejor precio",
+        "au meilleur prix",
+        "zum besten preis",
+        "miglior prezzo",
+        "tutti i modelli",
+        "preisnachlass",
+        "/collections/",
+        "/categoria/",
+        "/c/",
+    )
+    if any(p in low_title or p in low_url for p in category_phrases):
+        return True
+
+    return False
+
+
 def tokenize_query(query: str) -> List[str]:
     raw_tokens = re.findall(r"[a-z0-9àèéìòù]+", query.lower())
     stopwords = {
         "con", "per", "da", "il", "lo", "la", "i", "gli", "le", "un", "una", "e", "o",
-        "nero", "nera", "bianco", "bianca", "blu", "grigio", "argento",
+        "nero", "nera", "bianco", "bianca", "blu", "grigio", "argento", "gen",
     }
     return [t for t in raw_tokens if len(t) >= 2 and t not in stopwords]
 
 
 def is_relevant_product(title: str, query_tokens: List[str], strict_match: bool) -> Tuple[bool, int]:
-    """Verifica che il risultato riguardi davvero il device richiesto e non un brand concorrente."""
     t_lower = title.lower()
     if not query_tokens:
         return True, 0
@@ -244,13 +286,16 @@ def is_relevant_product(title: str, query_tokens: List[str], strict_match: bool)
 
     hits = sum(1 for tok in query_tokens if tok in t_lower)
     if strict_match:
+        # Se nella query c'è "pro max", verifica che ci siano entrambi nel titolo
+        if "pro" in query_tokens and "max" in query_tokens:
+            if "pro" not in t_lower or "max" not in t_lower:
+                return False, hits
         needed = min(len(query_tokens), 2 if len(query_tokens) >= 2 else 1)
         return (hits >= needed), hits
     return (hits >= 1), hits
 
 
 def matches_condition(text_blob: str, condition: str) -> bool:
-    """Filtra il risultato in base alla condizione scelta: Nuovo, Ricondizionato, Usato o Tutti."""
     if condition == "Tutti":
         return True
 
@@ -268,7 +313,6 @@ def matches_condition(text_blob: str, condition: str) -> bool:
 
 
 def build_localized_query(base_query: str, condition: str, gl: str) -> str:
-    """Arricchisce la query di ricerca in base alla condizione scelta e alla lingua del mercato."""
     if condition == "Ricondizionato":
         term = {
             "it": "ricondizionato",
@@ -338,42 +382,42 @@ def safe_serpapi_get(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
-    base_name = clean_query_text(query) or "Apple iPad mini"
+    base_name = clean_query_text(query) or "Apple iPhone 15 Pro Max"
     cond_tag = "" if condition == "Tutti" else f" ({condition})"
     factor = 1.0 if condition in {"Nuovo", "Tutti"} else (0.78 if condition == "Ricondizionato" else 0.65)
     return [
         {
-            "title": f"{base_name} 128GB Wi-Fi{cond_tag}",
+            "title": f"{base_name} 256GB Titanio Naturale{cond_tag}",
             "store": "Amazon.de" if condition != "Usato" else "Subito.it",
             "market_label": "Germania" if condition != "Usato" else "Italia",
-            "price_num": round(549.00 * factor, 2),
-            "price_display": format_amount(round(549.00 * factor, 2), "€"),
+            "price_num": round(849.00 * factor, 2),
+            "price_display": format_amount(round(849.00 * factor, 2), "€"),
             "delivery": "Spedizione UE",
             "link": "https://www.amazon.de",
             "thumbnail": "",
-            "hits": 3,
+            "hits": 4,
         },
         {
-            "title": f"{base_name} 128GB Wi-Fi{cond_tag}",
+            "title": f"{base_name} 256GB Titanio Nero{cond_tag}",
             "store": "Back Market" if condition == "Ricondizionato" else "Amazon.it",
             "market_label": "Italia",
-            "price_num": round(569.00 * factor, 2),
-            "price_display": format_amount(round(569.00 * factor, 2), "€"),
+            "price_num": round(879.00 * factor, 2),
+            "price_display": format_amount(round(879.00 * factor, 2), "€"),
             "delivery": "Spedizione gratuita",
             "link": "https://www.amazon.it",
             "thumbnail": "",
-            "hits": 3,
+            "hits": 4,
         },
         {
-            "title": f"{base_name} 128GB Wi-Fi{cond_tag}",
+            "title": f"{base_name} 256GB{cond_tag}",
             "store": "MediaWorld" if condition == "Nuovo" else "eBay",
             "market_label": "Italia",
-            "price_num": round(589.00 * factor, 2),
-            "price_display": format_amount(round(589.00 * factor, 2), "€"),
+            "price_num": round(899.00 * factor, 2),
+            "price_display": format_amount(round(899.00 * factor, 2), "€"),
             "delivery": "Disponibile online",
             "link": "https://www.mediaworld.it",
             "thumbnail": "",
-            "hits": 3,
+            "hits": 4,
         },
     ]
 
@@ -391,7 +435,7 @@ def search_top_three_offers(
     exclude_contracts: bool = True,
     strict_match: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Cerca con Google Search e restituisce i 3 prezzi più bassi filtrati per condizione."""
+    """Cerca schede prodotto reali con prezzo intero verificato (senza rate Klarna/PayPal né vetrine multi-modello)."""
     cleaned_q = clean_query_text(query)
     if store_filter.strip():
         cleaned_q = f"{cleaned_q} {store_filter.strip()}"
@@ -410,7 +454,8 @@ def search_top_three_offers(
 
     for gl, hl, market_label in markets:
         localized_q = build_localized_query(cleaned_q, condition, gl)
-        params = {
+
+        web_params = {
             "engine": "google",
             "q": localized_q,
             "api_key": api_key,
@@ -418,13 +463,24 @@ def search_top_three_offers(
             "hl": hl,
             "num": 20,
         }
-        payload = safe_serpapi_get(params)
+        payload_web = safe_serpapi_get(web_params)
 
-        # 1) Risultati Shopping integrati nella pagina Google Search
+        shop_params = {
+            "engine": "google_shopping",
+            "q": localized_q,
+            "api_key": api_key,
+            "gl": gl,
+            "hl": hl,
+            "num": 25,
+        }
+        payload_shop = safe_serpapi_get(shop_params)
+
         shopping_blocks = (
-            (payload.get("shopping_results") or [])
-            + (payload.get("inline_shopping_results") or [])
+            (payload_shop.get("shopping_results") or [])
+            + (payload_web.get("shopping_results") or [])
+            + (payload_web.get("inline_shopping_results") or [])
         )
+
         for item in shopping_blocks:
             title = (item.get("title") or "").strip()
             if not title:
@@ -443,10 +499,14 @@ def search_top_three_offers(
             if store_filter.strip() and store_filter.strip().lower() not in store_name.lower():
                 continue
 
+            offer_url = resolve_offer_url(item, title, store_name, gl)
+            if is_non_store_or_category_page(offer_url, title, store_name):
+                continue
+
             t_lower = title.lower()
             if exclude_accessories and any(w in t_lower for w in accessory_words):
                 continue
-            if exclude_contracts and has_contract_or_subscription(f"{title} {store_name}"):
+            if exclude_contracts and (has_contract_or_subscription(f"{title} {store_name}") or is_installment_or_bnpl_price(title)):
                 continue
             if not matches_condition(f"{title} {store_name}", condition):
                 continue
@@ -469,18 +529,21 @@ def search_top_three_offers(
                     "price_num": price_num,
                     "price_display": format_amount(price_num, currency_sym, str(item.get("price") or "N/D")),
                     "delivery": (item.get("delivery") or "").strip(),
-                    "link": resolve_offer_url(item, title, store_name, gl),
+                    "link": offer_url,
                     "thumbnail": sanitize_url(item.get("thumbnail")),
                     "hits": hits,
                 }
             )
 
-        # 2) Risultati organici Google Search
-        for org in (payload.get("organic_results") or []):
+        # Risultati organici: solo schede singole con prezzo strutturato e senza rate BNPL
+        for org in (payload_web.get("organic_results") or []):
             title = (org.get("title") or "").strip()
             snippet = (org.get("snippet") or "").strip()
             org_link = sanitize_url(org.get("link"))
             if not title or not org_link:
+                continue
+
+            if is_installment_or_bnpl_price(f"{title} {snippet}"):
                 continue
 
             rich_price = (
@@ -490,11 +553,6 @@ def search_top_three_offers(
                 .get("price")
             )
             price_num = parse_price(rich_price)
-            currency_sym = detect_currency_symbol(rich_price, gl)
-
-            if price_num is None:
-                price_num, currency_sym = extract_price_from_snippet(f"{title} {snippet}", gl)
-
             if price_num is None or price_num <= 0:
                 continue
             if min_price is not None and min_price > 0 and price_num < min_price:
@@ -506,6 +564,9 @@ def search_top_three_offers(
             if not source_label:
                 m_dom = re.search(r"https?://(?:www\.)?([^/]+)", org_link)
                 source_label = m_dom.group(1) if m_dom else "Web Store"
+
+            if is_non_store_or_category_page(org_link, title, source_label):
+                continue
 
             if store_filter.strip():
                 sf_low = store_filter.strip().lower()
@@ -524,6 +585,7 @@ def search_top_three_offers(
             if not ok:
                 continue
 
+            currency_sym = detect_currency_symbol(rich_price, gl)
             dedup_key = (title.lower(), source_label.lower(), round(price_num, 2))
             if dedup_key in seen_keys:
                 continue
@@ -536,7 +598,7 @@ def search_top_three_offers(
                     "market_label": market_label,
                     "price_num": price_num,
                     "price_display": format_amount(price_num, currency_sym),
-                    "delivery": "Google Search",
+                    "delivery": "Scheda Prodotto",
                     "link": org_link,
                     "thumbnail": sanitize_url(org.get("thumbnail")),
                     "hits": hits,
@@ -550,7 +612,7 @@ def search_top_three_offers(
 # --- Interfaccia principale ---
 st.title("🛒 Tech Price Finder — Top 3 Migliori Prezzi")
 st.caption(
-    "Cerca su Google Search e individua le 3 offerte con il prezzo più basso."
+    "Individua le 3 offerte reali a prezzo pieno su store e-commerce."
 )
 
 secret_key = ""
@@ -564,13 +626,13 @@ with st.sidebar:
     market_scope = st.radio(
         "Mercato",
         options=["Italia", "Europa", "Mondo"],
-        index=1,  # Default: Europa
+        index=1,
         help="Scegli se cercare solo in Italia, in Europa (default) o nel Mondo.",
     )
     condition_choice = st.radio(
         "Condizione",
         options=["Nuovo", "Ricondizionato", "Usato", "Tutti"],
-        index=2,  # Default: Nuovo
+        index=0,
         help="Filtra tra prodotti nuovi, ricondizionati, usati oppure mostra tutte le condizioni.",
     )
     use_demo = st.checkbox(
@@ -587,7 +649,7 @@ with st.sidebar:
         value=True,
     )
     no_contracts = st.checkbox(
-        "Escludi offerte con contratto / abbonamento",
+        "Escludi abbonamenti e pagamenti a rate",
         value=True,
     )
     store_hint = st.text_input(
@@ -617,9 +679,19 @@ with col_input:
 with col_btn:
     search_clicked = st.button("Cerca Top 3", type="primary", use_container_width=True)
 
-active_query = clean_query_text(device_query if (search_clicked or device_query.strip()) else "")
+st.markdown("**Esempi rapidi:**")
+ex1, ex2, ex3 = st.columns(3)
+quick_query: Optional[str] = None
+if ex1.button("Apple iPad mini", use_container_width=True):
+    quick_query = "Apple iPad mini"
+if ex2.button("Apple iPhone 16 256GB", use_container_width=True):
+    quick_query = "Apple iPhone 16 256GB"
+if ex3.button("iPad 11” nero", use_container_width=True):
+    quick_query = "iPad 11” nero"
 
-if search_clicked:
+active_query = clean_query_text(quick_query or (device_query if (search_clicked or device_query.strip()) else ""))
+
+if search_clicked or quick_query:
     if not active_query:
         st.warning("Scrivi prima il nome di un dispositivo nel campo di ricerca.")
     else:
@@ -637,7 +709,7 @@ if search_clicked:
                     st.info("Chiave SERPAPI_API_KEY non trovata nei Secrets: sto mostrando risultati Demo.")
             else:
                 with st.spinner(
-                    f"Sto cercando su Google Search ({market_scope} • {condition_choice}) per '{active_query}'..."
+                    f"Sto cercando ({market_scope} • {condition_choice}) per '{active_query}'..."
                 ):
                     top_three = search_top_three_offers(
                         query=active_query,
@@ -654,7 +726,7 @@ if search_clicked:
 
             if not top_three:
                 st.info(
-                    "Nessuna offerta trovata con questi filtri. Prova ad abbassare il 'Prezzo minimo', cambiare 'Condizione' o deselezionare 'Filtro pertinenza sul modello'."
+                    "Nessuna offerta verificata trovata con questi filtri. Prova a cambiare 'Condizione', abbassare il 'Prezzo minimo' o deselezionare 'Filtro pertinenza sul modello'."
                 )
             else:
                 st.subheader(
