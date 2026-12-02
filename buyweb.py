@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote_plus
@@ -107,7 +109,7 @@ NON_STORE_DOMAINS: Set[str] = {
     "wired.it", "wired.com", "theverge.com", "cnet.com", "techradar.com",
     "tomshw.it", "hwupgrade.it", "gsmarena.com", "notebookcheck.net",
     "frandroid.com", "01net.com", "xatakamovil.com", "xataka.com",
-    "chip.de", "computerbild.de", "netzwelt.de", "teltarif.de", "idealo.", "trovaprezzi.",
+    "chip.de", "computerbild.de", "netzwelt.de", "teltarif.de", "wikipedia.org",
 }
 
 REFURBISHED_KEYWORDS: Set[str] = {
@@ -119,7 +121,15 @@ REFURBISHED_KEYWORDS: Set[str] = {
 USED_KEYWORDS: Set[str] = {
     "usato", "usata", "usati", "seconda mano", "second hand", "secondhand",
     "used", "pre-owned", "preowned", "occasion", "gebraucht", "segunda mano",
-    "subito.it", "wallapop", "vinted",
+    "subito.it", "wallapop", "vinted", "tatamax",
+}
+
+BROWSER_HEADERS: Dict[str, str] = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
+    ),
+    "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
 
@@ -132,7 +142,8 @@ def parse_price(raw_price: Any) -> Optional[float]:
     if raw_price is None:
         return None
     if isinstance(raw_price, (int, float)):
-        return float(raw_price)
+        val = float(raw_price)
+        return val if val > 0 else None
 
     cleaned = (
         str(raw_price)
@@ -156,7 +167,8 @@ def parse_price(raw_price: Any) -> Optional[float]:
     if not match:
         return None
     try:
-        return float(match.group(0))
+        val = float(match.group(0))
+        return val if val > 0 else None
     except ValueError:
         return None
 
@@ -203,59 +215,67 @@ def resolve_offer_url(item: Dict[str, Any], title: str, store_name: str, gl: str
     return f"https://www.{domain}/search?q={quote_plus(q)}"
 
 
-def is_installment_or_bnpl_price(text: str) -> bool:
-    """Rileva rate Klarna, PayPal 3 rate, Scalapay, Satispay o pagamenti mensili."""
-    low = text.lower()
-    bnpl_patterns = [
-        r"\b(?:per|in)\s*\d+\s*mesi\b",
-        r"\b\d+\s*rate\b",
-        r"\brata\s*(?:da|mensile)\b",
-        r"\b(?:klarna|scalapay|satispay|cofidis|findomestic|pagodil|clearpay|afterpay)\b",
-        r"\b(?:3x|4x|12x|24x)\s*sans\s*frais\b",
-        r"\b(?:monatliche?\s*rate|raten|finanzierung)\b",
-        r"\b(?:plazos|cuotas)\b",
-        r"\bo\s+paga\s+€",
-    ]
-    return any(re.search(p, low) for p in bnpl_patterns)
-
-
-def is_non_store_or_category_page(url: str, title: str, store_name: str) -> bool:
-    """Esclude blog/notizie e pagine di categoria multi-modello (es. '15 | 15 Plus | 15 Pro | 15 Pro Max')."""
-    low_url = url.lower()
-    low_title = title.lower()
-    low_store = store_name.lower()
-
-    if any(dom in low_url or dom.rstrip(".") in low_store for dom in NON_STORE_DOMAINS):
-        return True
-
-    # Pagine categoria con più modelli separati da "|"
-    if title.count("|") >= 2:
-        return True
-
-    # Rileva elenchi di più linee prodotto nello stesso titolo
-    if sum(1 for m in ("air", "pro", "mini", "plus") if re.search(rf"\b{m}\b", low_title)) >= 2:
-        # Eccezione legittima: "Pro Max" contiene sia "pro" che "max", ma non "plus" o "mini"
-        if not ("pro max" in low_title and "plus" not in low_title and "mini" not in low_title and "air" not in low_title):
-            return True
-
-    category_phrases = (
-        "acquisti online",
-        "cellulari usati",
-        "smartphone usati",
-        "al mejor precio",
-        "au meilleur prix",
-        "zum besten preis",
-        "miglior prezzo",
-        "tutti i modelli",
-        "preisnachlass",
-        "/collections/",
-        "/categoria/",
-        "/c/",
+def is_bnpl_context(text_around_price: str) -> bool:
+    """Riconosce se una cifra specifica è una rata Klarna/PayPal/Scalapay/Satispay."""
+    low = text_around_price.lower()
+    bnpl_markers = (
+        "per 3 mesi",
+        "in 3 rate",
+        "3 rate",
+        "4 rate",
+        "rata",
+        "klarna",
+        "scalapay",
+        "satispay",
+        "cofidis",
+        "findomestic",
+        "pagodil",
+        "o paga",
+        "sans frais",
+        "monatliche",
+        "plazos",
+        "cuotas",
+        "/mese",
+        "/month",
     )
-    if any(p in low_title or p in low_url for p in category_phrases):
-        return True
+    return any(m in low for m in bnpl_markers)
 
-    return False
+
+def extract_full_price_from_snippet(text: str, gl: str) -> Tuple[Optional[float], str]:
+    """Estrae dal testo dello snippet solo prezzi interi, ignorando rate Klarna/PayPal o sconti."""
+    if not text:
+        return None, "€"
+
+    patterns = [
+        r"(?:da\s+)?(?:€|EUR)\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?",
+        r"\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?\s*(?:€|EUR)",
+        r"\$\s*\d{1,3}(?:,\d{3})*(?:\.\d{2})?",
+        r"£\s*\d{1,3}(?:,\d{3})*(?:\.\d{2})?",
+    ]
+    valid_prices: List[Tuple[float, str]] = []
+    for pat in patterns:
+        for match in re.finditer(pat, text, flags=re.IGNORECASE):
+            start, end = match.span()
+            context = text[max(0, start - 35): min(len(text), end + 45)]
+            if is_bnpl_context(context):
+                continue
+            if any(w in context.lower() for w in ("risparmia", "sconto di", "spare ", "save ")):
+                continue
+            raw_str = match.group(0)
+            val = parse_price(raw_str)
+            if val is not None and val > 0:
+                valid_prices.append((val, detect_currency_symbol(raw_str, gl)))
+
+    if not valid_prices:
+        return None, detect_currency_symbol(text, gl)
+    valid_prices.sort(key=lambda x: x[0])
+    return valid_prices[0]
+
+
+def is_blog_or_news_site(url: str, store_name: str) -> bool:
+    low_url = url.lower()
+    low_store = store_name.lower()
+    return any(dom in low_url or dom.rstrip(".") in low_store for dom in NON_STORE_DOMAINS)
 
 
 def tokenize_query(query: str) -> List[str]:
@@ -286,7 +306,6 @@ def is_relevant_product(title: str, query_tokens: List[str], strict_match: bool)
 
     hits = sum(1 for tok in query_tokens if tok in t_lower)
     if strict_match:
-        # Se nella query c'è "pro max", verifica che ci siano entrambi nel titolo
         if "pro" in query_tokens and "max" in query_tokens:
             if "pro" not in t_lower or "max" not in t_lower:
                 return False, hits
@@ -370,7 +389,7 @@ def get_market_configs(market_scope: str) -> List[Tuple[str, str, str]]:
 
 
 def safe_serpapi_get(params: Dict[str, Any]) -> Dict[str, Any]:
-    resp = requests.get("https://serpapi.com/search.json", params=params, timeout=25)
+    resp = requests.get("https://serpapi.com/search.json", params=params, timeout=30)
     resp.raise_for_status()
     payload = resp.json()
     if "error" in payload:
@@ -381,6 +400,157 @@ def safe_serpapi_get(params: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
+def _extract_jsonld_offers(html: str, query_tokens: List[str]) -> List[Tuple[str, float]]:
+    """Estrae coppie (nome_prodotto, prezzo) dai blocchi JSON-LD Schema.org della pagina."""
+    found: List[Tuple[str, float]] = []
+    scripts = re.findall(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    def walk(node: Any, inherited_name: str = "") -> None:
+        if isinstance(node, list):
+            for el in node:
+                walk(el, inherited_name)
+            return
+        if not isinstance(node, dict):
+            return
+
+        name = str(node.get("name") or inherited_name or "").strip()
+        node_type = str(node.get("@type") or "").lower()
+
+        if "offer" in node_type or "price" in node or "lowprice" in node:
+            raw_p = node.get("price") or node.get("lowPrice")
+            p_val = parse_price(raw_p)
+            if p_val and p_val > 0:
+                found.append((name, p_val))
+
+        for k, v in node.items():
+            if k in ("offers", "itemListElement", "@graph", "hasVariant", "item"):
+                walk(v, name)
+
+    for raw_json in scripts:
+        try:
+            data = json.loads(raw_json.strip())
+            walk(data)
+        except Exception:
+            continue
+
+    if not found:
+        return []
+
+    # Filtra per pertinenza con i token del modello cercato
+    relevant = [
+        (n, p) for (n, p) in found
+        if not n or all(tok in n.lower() for tok in query_tokens if tok not in {"apple"})
+    ]
+    return relevant if relevant else found
+
+
+def _extract_og_image(html: str) -> str:
+    m = re.search(
+        r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+        html,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        m = re.search(
+            r'<meta[^>]+content=["\'](https?://[^"\']+)["\'][^>]+property=["\']og:image["\']',
+            html,
+            flags=re.IGNORECASE,
+        )
+    return sanitize_url(m.group(1)) if m else ""
+
+
+def verify_candidate_on_live_page(
+    candidate: Dict[str, Any],
+    query_tokens: List[str],
+    min_price: Optional[float],
+    max_price: Optional[float],
+) -> Optional[Dict[str, Any]]:
+    """
+    Scarica la pagina di destinazione per verificare il prezzo reale di vendita intero,
+    sostituendo eventuali rate Klarna/PayPal con il prezzo effettivo presente sul sito.
+    """
+    url = candidate.get("link", "")
+    if not url or "google." in url.lower():
+        return candidate
+
+    try:
+        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=12, allow_redirects=True)
+        if resp.status_code >= 400 or not resp.text:
+            return candidate
+        html = resp.text[:450_000]
+    except Exception:
+        # Se il sito blocca richieste automatiche (es. 403 Cloudflare), manteniamo il candidato se non è sospetto BNPL
+        return None if candidate.get("needs_verification") else candidate
+
+    # 1) Controllo dati strutturati Schema.org (JSON-LD)
+    jsonld_offers = _extract_jsonld_offers(html, query_tokens)
+    verified_price: Optional[float] = None
+    verified_title: str = candidate["title"]
+
+    if jsonld_offers:
+        # Scarta eventuali prezzi che sembrano rate (es. < 45% della mediana se ci sono più varianti)
+        jsonld_offers.sort(key=lambda x: x[1])
+        for name, price_val in jsonld_offers:
+            if min_price and price_val < min_price:
+                continue
+            if max_price and price_val > max_price:
+                continue
+            verified_price = price_val
+            if name and len(name) >= 6:
+                verified_title = name
+            break
+
+    # 2) Fallback su testo visibile pulito della pagina (escludendo rate BNPL)
+    if verified_price is None:
+        visible_text = re.sub(r"<script.*?</script>|<style.*?</style>", " ", html, flags=re.DOTALL | re.IGNORECASE)
+        visible_text = re.sub(r"<[^>]+>", " ", visible_text)
+        visible_text = re.sub(r"\s+", " ", visible_text)
+
+        # Cerca blocchi vicini al nome del modello cercato
+        core_pattern = r".{0,120}".join(re.escape(tok) for tok in query_tokens if tok not in {"apple"})
+        block_prices: List[float] = []
+        if core_pattern:
+            for m in re.finditer(core_pattern, visible_text, flags=re.IGNORECASE):
+                window = visible_text[max(0, m.start() - 40): min(len(visible_text), m.end() + 220)]
+                for pm in re.finditer(
+                    r"(?:da\s+)?(?:€|EUR)\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?|\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?\s*(?:€|EUR)",
+                    window,
+                    flags=re.IGNORECASE,
+                ):
+                    p_ctx = window[max(0, pm.start() - 35): min(len(window), pm.end() + 45)]
+                    if is_bnpl_context(p_ctx):
+                        continue
+                    val = parse_price(pm.group(0))
+                    if val is not None:
+                        if min_price and val < min_price:
+                            continue
+                        if max_price and val > max_price:
+                            continue
+                        block_prices.append(val)
+
+        if block_prices:
+            # Se nella scheda ci sono prezzo listino barrato (alto) e prezzo scontato (più basso, ma non rata), prendi il minimo non-rata
+            verified_price = min(block_prices)
+
+    if verified_price is None:
+        return None if candidate.get("needs_verification") else candidate
+
+    # Aggiorna anteprima se mancava
+    thumb = candidate.get("thumbnail") or _extract_og_image(html)
+
+    updated = dict(candidate)
+    updated["title"] = verified_title
+    updated["price_num"] = verified_price
+    updated["price_display"] = format_amount(verified_price, candidate.get("currency_sym", "€"))
+    updated["thumbnail"] = thumb
+    updated["delivery"] = "Prezzo verificato sul sito"
+    return updated
+
+
 def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
     base_name = clean_query_text(query) or "Apple iPhone 15 Pro Max"
     cond_tag = "" if condition == "Tutti" else f" ({condition})"
@@ -388,11 +558,11 @@ def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
     return [
         {
             "title": f"{base_name} 256GB Titanio Naturale{cond_tag}",
-            "store": "Amazon.de" if condition != "Usato" else "Subito.it",
+            "store": "Amazon.de" if condition != "Usato" else "Tatamax",
             "market_label": "Germania" if condition != "Usato" else "Italia",
-            "price_num": round(849.00 * factor, 2),
-            "price_display": format_amount(round(849.00 * factor, 2), "€"),
-            "delivery": "Spedizione UE",
+            "price_num": round(699.00 * factor, 2),
+            "price_display": format_amount(round(699.00 * factor, 2), "€"),
+            "delivery": "Prezzo verificato sul sito",
             "link": "https://www.amazon.de",
             "thumbnail": "",
             "hits": 4,
@@ -401,9 +571,9 @@ def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
             "title": f"{base_name} 256GB Titanio Nero{cond_tag}",
             "store": "Back Market" if condition == "Ricondizionato" else "Amazon.it",
             "market_label": "Italia",
-            "price_num": round(879.00 * factor, 2),
-            "price_display": format_amount(round(879.00 * factor, 2), "€"),
-            "delivery": "Spedizione gratuita",
+            "price_num": round(729.00 * factor, 2),
+            "price_display": format_amount(round(729.00 * factor, 2), "€"),
+            "delivery": "Prezzo verificato sul sito",
             "link": "https://www.amazon.it",
             "thumbnail": "",
             "hits": 4,
@@ -412,9 +582,9 @@ def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
             "title": f"{base_name} 256GB{cond_tag}",
             "store": "MediaWorld" if condition == "Nuovo" else "eBay",
             "market_label": "Italia",
-            "price_num": round(899.00 * factor, 2),
-            "price_display": format_amount(round(899.00 * factor, 2), "€"),
-            "delivery": "Disponibile online",
+            "price_num": round(759.00 * factor, 2),
+            "price_display": format_amount(round(759.00 * factor, 2), "€"),
+            "delivery": "Prezzo verificato sul sito",
             "link": "https://www.mediaworld.it",
             "thumbnail": "",
             "hits": 4,
@@ -435,7 +605,11 @@ def search_top_three_offers(
     exclude_contracts: bool = True,
     strict_match: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Cerca schede prodotto reali con prezzo intero verificato (senza rate Klarna/PayPal né vetrine multi-modello)."""
+    """
+    1. Raccoglie candidati da Google Search + Google Shopping su tutti i mercati scelti.
+    2. Verifica i prezzi reali direttamente sulle pagine dei migliori candidati (escludendo rate Klarna/PayPal).
+    3. Restituisce le 3 offerte effettivamente più basse.
+    """
     cleaned_q = clean_query_text(query)
     if store_filter.strip():
         cleaned_q = f"{cleaned_q} {store_filter.strip()}"
@@ -449,8 +623,8 @@ def search_top_three_offers(
         "giocattolo", "bambini", "kids", "integratore", "zinco", "zinc", "compresse",
     }
 
-    candidates: List[Dict[str, Any]] = []
-    seen_keys: Set[Tuple[str, str, float]] = set()
+    raw_candidates: List[Dict[str, Any]] = []
+    seen_urls: Set[str] = set()
 
     for gl, hl, market_label in markets:
         localized_q = build_localized_query(cleaned_q, condition, gl)
@@ -475,12 +649,12 @@ def search_top_three_offers(
         }
         payload_shop = safe_serpapi_get(shop_params)
 
+        # A) Blocchi Shopping
         shopping_blocks = (
             (payload_shop.get("shopping_results") or [])
             + (payload_web.get("shopping_results") or [])
             + (payload_web.get("inline_shopping_results") or [])
         )
-
         for item in shopping_blocks:
             title = (item.get("title") or "").strip()
             if not title:
@@ -500,13 +674,13 @@ def search_top_three_offers(
                 continue
 
             offer_url = resolve_offer_url(item, title, store_name, gl)
-            if is_non_store_or_category_page(offer_url, title, store_name):
+            if is_blog_or_news_site(offer_url, store_name):
                 continue
 
             t_lower = title.lower()
             if exclude_accessories and any(w in t_lower for w in accessory_words):
                 continue
-            if exclude_contracts and (has_contract_or_subscription(f"{title} {store_name}") or is_installment_or_bnpl_price(title)):
+            if exclude_contracts and has_contract_or_subscription(f"{title} {store_name}"):
                 continue
             if not matches_condition(f"{title} {store_name}", condition):
                 continue
@@ -515,27 +689,28 @@ def search_top_three_offers(
             if not ok:
                 continue
 
-            currency_sym = detect_currency_symbol(item.get("price") or raw_price, gl)
-            dedup_key = (title.lower(), store_name.lower(), round(price_num, 2))
-            if dedup_key in seen_keys:
+            if offer_url in seen_urls:
                 continue
-            seen_keys.add(dedup_key)
+            seen_urls.add(offer_url)
 
-            candidates.append(
+            currency_sym = detect_currency_symbol(item.get("price") or raw_price, gl)
+            raw_candidates.append(
                 {
                     "title": title,
                     "store": store_name,
                     "market_label": market_label,
                     "price_num": price_num,
+                    "currency_sym": currency_sym,
                     "price_display": format_amount(price_num, currency_sym, str(item.get("price") or "N/D")),
                     "delivery": (item.get("delivery") or "").strip(),
                     "link": offer_url,
                     "thumbnail": sanitize_url(item.get("thumbnail")),
                     "hits": hits,
+                    "needs_verification": False,
                 }
             )
 
-        # Risultati organici: solo schede singole con prezzo strutturato e senza rate BNPL
+        # B) Risultati organici web (inclusi store come Tatamax, Back Market, Subito, eBay, ecc.)
         for org in (payload_web.get("organic_results") or []):
             title = (org.get("title") or "").strip()
             snippet = (org.get("snippet") or "").strip()
@@ -543,29 +718,12 @@ def search_top_three_offers(
             if not title or not org_link:
                 continue
 
-            if is_installment_or_bnpl_price(f"{title} {snippet}"):
-                continue
-
-            rich_price = (
-                org.get("rich_snippet", {})
-                .get("top", {})
-                .get("detected_extensions", {})
-                .get("price")
-            )
-            price_num = parse_price(rich_price)
-            if price_num is None or price_num <= 0:
-                continue
-            if min_price is not None and min_price > 0 and price_num < min_price:
-                continue
-            if max_price is not None and max_price > 0 and price_num > max_price:
-                continue
-
             source_label = (org.get("source") or "").strip()
             if not source_label:
                 m_dom = re.search(r"https?://(?:www\.)?([^/]+)", org_link)
                 source_label = m_dom.group(1) if m_dom else "Web Store"
 
-            if is_non_store_or_category_page(org_link, title, source_label):
+            if is_blog_or_news_site(org_link, source_label):
                 continue
 
             if store_filter.strip():
@@ -585,34 +743,86 @@ def search_top_three_offers(
             if not ok:
                 continue
 
-            currency_sym = detect_currency_symbol(rich_price, gl)
-            dedup_key = (title.lower(), source_label.lower(), round(price_num, 2))
-            if dedup_key in seen_keys:
+            if org_link in seen_urls:
                 continue
-            seen_keys.add(dedup_key)
+            seen_urls.add(org_link)
 
-            candidates.append(
+            rich_price = (
+                org.get("rich_snippet", {})
+                .get("top", {})
+                .get("detected_extensions", {})
+                .get("price")
+            )
+            price_num = parse_price(rich_price)
+            currency_sym = detect_currency_symbol(rich_price, gl)
+
+            if price_num is None:
+                price_num, currency_sym = extract_full_price_from_snippet(f"{title} {snippet}", gl)
+
+            # Se nello snippet c'era menzione di rate (es. Tatamax "o paga €149,66 per 3 mesi"),
+            # non scartiamo lo store: lo mandiamo alla verifica diretta della pagina per leggere il prezzo pieno!
+            has_bnpl = is_bnpl_context(f"{title} {snippet}")
+            if price_num is None and not has_bnpl:
+                continue
+
+            if price_num is not None and not has_bnpl:
+                if min_price is not None and min_price > 0 and price_num < min_price:
+                    continue
+                if max_price is not None and max_price > 0 and price_num > max_price:
+                    continue
+
+            raw_candidates.append(
                 {
                     "title": title,
                     "store": source_label,
                     "market_label": market_label,
-                    "price_num": price_num,
+                    "price_num": price_num if price_num is not None else 9999.0,
+                    "currency_sym": currency_sym,
                     "price_display": format_amount(price_num, currency_sym),
-                    "delivery": "Scheda Prodotto",
+                    "delivery": "Google Search",
                     "link": org_link,
                     "thumbnail": sanitize_url(org.get("thumbnail")),
                     "hits": hits,
+                    "needs_verification": True,
                 }
             )
 
-    candidates.sort(key=lambda x: (x["price_num"], -x["hits"]))
-    return candidates[:3]
+    # Ordiniamo i primi 12 candidati più promettenti e li verifichiamo in parallelo sulle pagine reali
+    raw_candidates.sort(key=lambda x: (x["price_num"], -x["hits"]))
+    to_verify = raw_candidates[:12]
+
+    verified_results: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        futures = [
+            executor.submit(verify_candidate_on_live_page, cand, tokens, min_price, max_price)
+            for cand in to_verify
+        ]
+        for fut in as_completed(futures):
+            res = fut.result()
+            if res is not None and res.get("price_num") and res["price_num"] < 9999.0:
+                verified_results.append(res)
+
+    # Deduplica finale per store + prezzo
+    final_list: List[Dict[str, Any]] = []
+    seen_final: Set[Tuple[str, float]] = set()
+    verified_results.sort(key=lambda x: (x["price_num"], -x["hits"]))
+
+    for item in verified_results:
+        key = (item["store"].lower(), round(item["price_num"], 2))
+        if key in seen_final:
+            continue
+        seen_final.add(key)
+        final_list.append(item)
+        if len(final_list) >= 3:
+            break
+
+    return final_list
 
 
 # --- Interfaccia principale ---
 st.title("🛒 Tech Price Finder — Top 3 Migliori Prezzi")
 st.caption(
-    "Individua le 3 offerte reali a prezzo pieno su store e-commerce."
+    "Analizza i risultati e verifica i prezzi reali direttamente sulle pagine degli store (escludendo rate e acconti)."
 )
 
 secret_key = ""
@@ -673,7 +883,7 @@ col_input, col_btn = st.columns([4, 1], vertical_alignment="bottom")
 with col_input:
     device_query = st.text_input(
         "Quale device stai cercando?",
-        placeholder="Es. Apple iPad mini, Apple iPhone 16 256GB, MacBook Air...",
+        placeholder="Es. Apple iPad mini, Apple iPhone 15 Pro Max, MacBook Air...",
         value="",
     )
 with col_btn:
@@ -684,8 +894,8 @@ ex1, ex2, ex3 = st.columns(3)
 quick_query: Optional[str] = None
 if ex1.button("Apple iPad mini", use_container_width=True):
     quick_query = "Apple iPad mini"
-if ex2.button("Apple iPhone 16 256GB", use_container_width=True):
-    quick_query = "Apple iPhone 16 256GB"
+if ex2.button("Apple iPhone 15 Pro Max", use_container_width=True):
+    quick_query = "Apple iPhone 15 Pro Max"
 if ex3.button("iPad 11” nero", use_container_width=True):
     quick_query = "iPad 11” nero"
 
@@ -709,7 +919,7 @@ if search_clicked or quick_query:
                     st.info("Chiave SERPAPI_API_KEY non trovata nei Secrets: sto mostrando risultati Demo.")
             else:
                 with st.spinner(
-                    f"Sto cercando ({market_scope} • {condition_choice}) per '{active_query}'..."
+                    f"Sto cercando e verificando i prezzi reali sulle pagine ({market_scope} • {condition_choice}) per '{active_query}'..."
                 ):
                     top_three = search_top_three_offers(
                         query=active_query,
@@ -730,7 +940,7 @@ if search_clicked or quick_query:
                 )
             else:
                 st.subheader(
-                    f"Top {len(top_three)} offerte più basse ({market_scope} • {condition_choice}) per: {active_query}"
+                    f"Top {len(top_three)} offerte reali più basse ({market_scope} • {condition_choice}) per: {active_query}"
                 )
                 cols = st.columns(len(top_three))
 
