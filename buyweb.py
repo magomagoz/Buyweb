@@ -617,9 +617,9 @@ with col_input:
 with col_btn:
     search_clicked = st.button("Cerca Top 3", type="primary", use_container_width=True)
 
-active_query = clean_query_text(quick_query or (device_query if (search_clicked or device_query.strip()) else ""))
+active_query = clean_query_text(device_query if (search_clicked or device_query.strip()) else "")
 
-if search_clicked or quick_query:
+if search_clicked:
     if not active_query:
         st.warning("Scrivi prima il nome di un dispositivo nel campo di ricerca.")
     else:
