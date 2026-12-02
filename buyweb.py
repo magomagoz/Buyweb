@@ -570,7 +570,7 @@ with st.sidebar:
     condition_choice = st.radio(
         "Condizione",
         options=["Nuovo", "Ricondizionato", "Usato", "Tutti"],
-        index=0,  # Default: Nuovo
+        index=2,  # Default: Nuovo
         help="Filtra tra prodotti nuovi, ricondizionati, usati oppure mostra tutte le condizioni.",
     )
     use_demo = st.checkbox(
@@ -616,16 +616,6 @@ with col_input:
     )
 with col_btn:
     search_clicked = st.button("Cerca Top 3", type="primary", use_container_width=True)
-
-st.markdown("**Esempi rapidi:**")
-ex1, ex2, ex3 = st.columns(3)
-quick_query: Optional[str] = None
-if ex1.button("Apple iPad mini", use_container_width=True):
-    quick_query = "Apple iPad mini"
-if ex2.button("Apple iPhone 16 256GB", use_container_width=True):
-    quick_query = "Apple iPhone 16 256GB"
-if ex3.button("iPad 11” nero", use_container_width=True):
-    quick_query = "iPad 11” nero"
 
 active_query = clean_query_text(quick_query or (device_query if (search_clicked or device_query.strip()) else ""))
 
