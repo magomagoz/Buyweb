@@ -889,6 +889,16 @@ with col_input:
 with col_btn:
     search_clicked = st.button("Cerca Top 3", type="primary", use_container_width=True)
 
+st.markdown("**Esempi rapidi:**")
+ex1, ex2, ex3 = st.columns(3)
+quick_query: Optional[str] = None
+if ex1.button("Apple iPad mini", use_container_width=True):
+    quick_query = "Apple iPad mini"
+if ex2.button("Apple iPhone 15 Pro Max", use_container_width=True):
+    quick_query = "Apple iPhone 15 Pro Max"
+if ex3.button("iPad 11” nero", use_container_width=True):
+    quick_query = "iPad 11” nero"
+
 active_query = clean_query_text(quick_query or (device_query if (search_clicked or device_query.strip()) else ""))
 
 if search_clicked or quick_query:
