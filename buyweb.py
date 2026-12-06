@@ -836,13 +836,13 @@ with st.sidebar:
     market_scope = st.radio(
         "Mercato",
         options=["Italia", "Europa", "Mondo"],
-        index=0,
+        index=1,
         help="Scegli se cercare solo in Italia, in Europa (default) o nel Mondo.",
     )
     condition_choice = st.radio(
         "Condizione",
         options=["Nuovo", "Ricondizionato", "Usato", "Tutti"],
-        index=1,
+        index=3,
         help="Filtra tra prodotti nuovi, ricondizionati, usati oppure mostra tutte le condizioni.",
     )
     use_demo = st.checkbox(
@@ -870,7 +870,7 @@ with st.sidebar:
         "Prezzo minimo (0 = nessun limite)",
         min_value=0.0,
         step=50.0,
-        value=100.0,
+        value=0.0,
     )
     max_budget = st.number_input(
         "Prezzo massimo (0 = nessun limite)",
@@ -888,16 +888,6 @@ with col_input:
     )
 with col_btn:
     search_clicked = st.button("Cerca Top 3", type="primary", use_container_width=True)
-
-st.markdown("**Esempi rapidi:**")
-ex1, ex2, ex3 = st.columns(3)
-quick_query: Optional[str] = None
-if ex1.button("Apple iPad mini", use_container_width=True):
-    quick_query = "Apple iPad mini"
-if ex2.button("Apple iPhone 15 Pro Max", use_container_width=True):
-    quick_query = "Apple iPhone 15 Pro Max"
-if ex3.button("iPad 11” nero", use_container_width=True):
-    quick_query = "iPad 11” nero"
 
 active_query = clean_query_text(quick_query or (device_query if (search_clicked or device_query.strip()) else ""))
 
