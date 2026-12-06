@@ -836,13 +836,13 @@ with st.sidebar:
     market_scope = st.radio(
         "Mercato",
         options=["Italia", "Europa", "Mondo"],
-        index=1,
+        index=0,
         help="Scegli se cercare solo in Italia, in Europa (default) o nel Mondo.",
     )
     condition_choice = st.radio(
         "Condizione",
         options=["Nuovo", "Ricondizionato", "Usato", "Tutti"],
-        index=0,
+        index=1,
         help="Filtra tra prodotti nuovi, ricondizionati, usati oppure mostra tutte le condizioni.",
     )
     use_demo = st.checkbox(
