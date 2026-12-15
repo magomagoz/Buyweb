@@ -1076,7 +1076,7 @@ with st.sidebar:
     condition_choice = st.radio(
         "Condizione",
         options=["Nuovo", "Ricondizionato", "Usato", "Tutti"],
-        index=0,
+        index=1,
         help="Per Ricondizionato e Usato interroga prioritariamente i 5 principali store tech di ogni paese.",
     )
     use_demo = st.checkbox(
