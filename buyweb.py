@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import re
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote_plus
 import requests
@@ -133,6 +134,12 @@ BROWSER_HEADERS: Dict[str, str] = {
 }
 
 
+def redact_api_key(text: str, api_key: str) -> str:
+    if not text or not api_key:
+        return text
+    return text.replace(api_key, "***")
+
+
 def clean_query_text(query: str) -> str:
     q = query.replace("“", '"').replace("”", '"').replace("’", "'")
     return re.sub(r"\s+", " ", q).strip()
@@ -216,7 +223,6 @@ def resolve_offer_url(item: Dict[str, Any], title: str, store_name: str, gl: str
 
 
 def is_bnpl_context(text_around_price: str) -> bool:
-    """Riconosce se una cifra specifica è una rata Klarna/PayPal/Scalapay/Satispay."""
     low = text_around_price.lower()
     bnpl_markers = (
         "per 3 mesi",
@@ -242,7 +248,6 @@ def is_bnpl_context(text_around_price: str) -> bool:
 
 
 def extract_full_price_from_snippet(text: str, gl: str) -> Tuple[Optional[float], str]:
-    """Estrae dal testo dello snippet solo prezzi interi, ignorando rate Klarna/PayPal o sconti."""
     if not text:
         return None, "€"
 
@@ -388,20 +393,32 @@ def get_market_configs(market_scope: str) -> List[Tuple[str, str, str]]:
     ]
 
 
-def safe_serpapi_get(params: Dict[str, Any]) -> Dict[str, Any]:
-    resp = requests.get("https://serpapi.com/search.json", params=params, timeout=30)
-    resp.raise_for_status()
-    payload = resp.json()
-    if "error" in payload:
-        err_msg = str(payload["error"]).lower()
-        if "hasn't returned any results" in err_msg or "no results" in err_msg:
-            return {}
-        raise RuntimeError(payload["error"])
-    return payload
+def safe_serpapi_get(params: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """
+    Esegue una chiamata a SerpApi.
+    Ritorna (payload, rate_limited). Se riceve 429, attende brevemente e riprova una volta.
+    """
+    for attempt in range(2):
+        resp = requests.get("https://serpapi.com/search.json", params=params, timeout=30)
+        if resp.status_code == 429:
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            return {}, True
+        resp.raise_for_status()
+        payload = resp.json()
+        if "error" in payload:
+            err_msg = str(payload["error"]).lower()
+            if "hasn't returned any results" in err_msg or "no results" in err_msg:
+                return {}, False
+            if "rate limit" in err_msg or "too many requests" in err_msg:
+                return {}, True
+            raise RuntimeError(payload["error"])
+        return payload, False
+    return {}, True
 
 
 def _extract_jsonld_offers(html: str, query_tokens: List[str]) -> List[Tuple[str, float]]:
-    """Estrae coppie (nome_prodotto, prezzo) dai blocchi JSON-LD Schema.org della pagina."""
     found: List[Tuple[str, float]] = []
     scripts = re.findall(
         r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
@@ -440,7 +457,6 @@ def _extract_jsonld_offers(html: str, query_tokens: List[str]) -> List[Tuple[str
     if not found:
         return []
 
-    # Filtra per pertinenza con i token del modello cercato
     relevant = [
         (n, p) for (n, p) in found
         if not n or all(tok in n.lower() for tok in query_tokens if tok not in {"apple"})
@@ -469,30 +485,23 @@ def verify_candidate_on_live_page(
     min_price: Optional[float],
     max_price: Optional[float],
 ) -> Optional[Dict[str, Any]]:
-    """
-    Scarica la pagina di destinazione per verificare il prezzo reale di vendita intero,
-    sostituendo eventuali rate Klarna/PayPal con il prezzo effettivo presente sul sito.
-    """
     url = candidate.get("link", "")
     if not url or "google." in url.lower():
         return candidate
 
     try:
-        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=12, allow_redirects=True)
+        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=10, allow_redirects=True)
         if resp.status_code >= 400 or not resp.text:
             return candidate
-        html = resp.text[:450_000]
+        html = resp.text[:400_000]
     except Exception:
-        # Se il sito blocca richieste automatiche (es. 403 Cloudflare), manteniamo il candidato se non è sospetto BNPL
         return None if candidate.get("needs_verification") else candidate
 
-    # 1) Controllo dati strutturati Schema.org (JSON-LD)
     jsonld_offers = _extract_jsonld_offers(html, query_tokens)
     verified_price: Optional[float] = None
     verified_title: str = candidate["title"]
 
     if jsonld_offers:
-        # Scarta eventuali prezzi che sembrano rate (es. < 45% della mediana se ci sono più varianti)
         jsonld_offers.sort(key=lambda x: x[1])
         for name, price_val in jsonld_offers:
             if min_price and price_val < min_price:
@@ -504,13 +513,11 @@ def verify_candidate_on_live_page(
                 verified_title = name
             break
 
-    # 2) Fallback su testo visibile pulito della pagina (escludendo rate BNPL)
     if verified_price is None:
         visible_text = re.sub(r"<script.*?</script>|<style.*?</style>", " ", html, flags=re.DOTALL | re.IGNORECASE)
         visible_text = re.sub(r"<[^>]+>", " ", visible_text)
         visible_text = re.sub(r"\s+", " ", visible_text)
 
-        # Cerca blocchi vicini al nome del modello cercato
         core_pattern = r".{0,120}".join(re.escape(tok) for tok in query_tokens if tok not in {"apple"})
         block_prices: List[float] = []
         if core_pattern:
@@ -533,13 +540,11 @@ def verify_candidate_on_live_page(
                         block_prices.append(val)
 
         if block_prices:
-            # Se nella scheda ci sono prezzo listino barrato (alto) e prezzo scontato (più basso, ma non rata), prendi il minimo non-rata
             verified_price = min(block_prices)
 
     if verified_price is None:
         return None if candidate.get("needs_verification") else candidate
 
-    # Aggiorna anteprima se mancava
     thumb = candidate.get("thumbnail") or _extract_og_image(html)
 
     updated = dict(candidate)
@@ -552,27 +557,27 @@ def verify_candidate_on_live_page(
 
 
 def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
-    base_name = clean_query_text(query) or "Apple iPhone 15 Pro Max"
+    base_name = clean_query_text(query) or "Apple iPad Pro 11"
     cond_tag = "" if condition == "Tutti" else f" ({condition})"
     factor = 1.0 if condition in {"Nuovo", "Tutti"} else (0.78 if condition == "Ricondizionato" else 0.65)
     return [
         {
-            "title": f"{base_name} 256GB Titanio Naturale{cond_tag}",
+            "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
             "store": "Amazon.de" if condition != "Usato" else "Tatamax",
             "market_label": "Germania" if condition != "Usato" else "Italia",
-            "price_num": round(699.00 * factor, 2),
-            "price_display": format_amount(round(699.00 * factor, 2), "€"),
+            "price_num": round(899.00 * factor, 2),
+            "price_display": format_amount(round(899.00 * factor, 2), "€"),
             "delivery": "Prezzo verificato sul sito",
             "link": "https://www.amazon.de",
             "thumbnail": "",
             "hits": 4,
         },
         {
-            "title": f"{base_name} 256GB Titanio Nero{cond_tag}",
+            "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
             "store": "Back Market" if condition == "Ricondizionato" else "Amazon.it",
             "market_label": "Italia",
-            "price_num": round(729.00 * factor, 2),
-            "price_display": format_amount(round(729.00 * factor, 2), "€"),
+            "price_num": round(929.00 * factor, 2),
+            "price_display": format_amount(round(929.00 * factor, 2), "€"),
             "delivery": "Prezzo verificato sul sito",
             "link": "https://www.amazon.it",
             "thumbnail": "",
@@ -582,8 +587,8 @@ def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
             "title": f"{base_name} 256GB{cond_tag}",
             "store": "MediaWorld" if condition == "Nuovo" else "eBay",
             "market_label": "Italia",
-            "price_num": round(759.00 * factor, 2),
-            "price_display": format_amount(round(759.00 * factor, 2), "€"),
+            "price_num": round(949.00 * factor, 2),
+            "price_display": format_amount(round(949.00 * factor, 2), "€"),
             "delivery": "Prezzo verificato sul sito",
             "link": "https://www.mediaworld.it",
             "thumbnail": "",
@@ -592,7 +597,7 @@ def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
     ]
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=600, show_spinner=False)
 def search_top_three_offers(
     query: str,
     api_key: str,
@@ -604,11 +609,10 @@ def search_top_three_offers(
     exclude_accessories: bool = True,
     exclude_contracts: bool = True,
     strict_match: bool = True,
-) -> List[Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], bool]:
     """
-    1. Raccoglie candidati da Google Search + Google Shopping su tutti i mercati scelti.
-    2. Verifica i prezzi reali direttamente sulle pagine dei migliori candidati (escludendo rate Klarna/PayPal).
-    3. Restituisce le 3 offerte effettivamente più basse.
+    Ritorna (top_3_offerte, hit_rate_limit).
+    Usa 1 chiamata Google Search per mercato per evitare errori 429 su SerpApi.
     """
     cleaned_q = clean_query_text(query)
     if store_filter.strip():
@@ -625,11 +629,14 @@ def search_top_three_offers(
 
     raw_candidates: List[Dict[str, Any]] = []
     seen_urls: Set[str] = set()
+    rate_limited_any = False
 
-    for gl, hl, market_label in markets:
+    for idx_m, (gl, hl, market_label) in enumerate(markets):
+        if idx_m > 0:
+            time.sleep(0.35)
+
         localized_q = build_localized_query(cleaned_q, condition, gl)
-
-        web_params = {
+        params = {
             "engine": "google",
             "q": localized_q,
             "api_key": api_key,
@@ -637,23 +644,18 @@ def search_top_three_offers(
             "hl": hl,
             "num": 20,
         }
-        payload_web = safe_serpapi_get(web_params)
+        payload, is_429 = safe_serpapi_get(params)
+        if is_429:
+            rate_limited_any = True
+            # Se già abbiamo candidati validi, non martelliamo ulteriormente l'API
+            if len(raw_candidates) >= 6:
+                break
+            continue
 
-        shop_params = {
-            "engine": "google_shopping",
-            "q": localized_q,
-            "api_key": api_key,
-            "gl": gl,
-            "hl": hl,
-            "num": 25,
-        }
-        payload_shop = safe_serpapi_get(shop_params)
-
-        # A) Blocchi Shopping
+        # A) Blocchi shopping inclusi nella risposta Google Search
         shopping_blocks = (
-            (payload_shop.get("shopping_results") or [])
-            + (payload_web.get("shopping_results") or [])
-            + (payload_web.get("inline_shopping_results") or [])
+            (payload.get("shopping_results") or [])
+            + (payload.get("inline_shopping_results") or [])
         )
         for item in shopping_blocks:
             title = (item.get("title") or "").strip()
@@ -710,8 +712,8 @@ def search_top_three_offers(
                 }
             )
 
-        # B) Risultati organici web (inclusi store come Tatamax, Back Market, Subito, eBay, ecc.)
-        for org in (payload_web.get("organic_results") or []):
+        # B) Risultati organici web
+        for org in (payload.get("organic_results") or []):
             title = (org.get("title") or "").strip()
             snippet = (org.get("snippet") or "").strip()
             org_link = sanitize_url(org.get("link"))
@@ -759,8 +761,6 @@ def search_top_three_offers(
             if price_num is None:
                 price_num, currency_sym = extract_full_price_from_snippet(f"{title} {snippet}", gl)
 
-            # Se nello snippet c'era menzione di rate (es. Tatamax "o paga €149,66 per 3 mesi"),
-            # non scartiamo lo store: lo mandiamo alla verifica diretta della pagina per leggere il prezzo pieno!
             has_bnpl = is_bnpl_context(f"{title} {snippet}")
             if price_num is None and not has_bnpl:
                 continue
@@ -787,12 +787,11 @@ def search_top_three_offers(
                 }
             )
 
-    # Ordiniamo i primi 12 candidati più promettenti e li verifichiamo in parallelo sulle pagine reali
     raw_candidates.sort(key=lambda x: (x["price_num"], -x["hits"]))
-    to_verify = raw_candidates[:12]
+    to_verify = raw_candidates[:8]
 
     verified_results: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=6) as executor:
+    with ThreadPoolExecutor(max_workers=4) as executor:
         futures = [
             executor.submit(verify_candidate_on_live_page, cand, tokens, min_price, max_price)
             for cand in to_verify
@@ -802,7 +801,6 @@ def search_top_three_offers(
             if res is not None and res.get("price_num") and res["price_num"] < 9999.0:
                 verified_results.append(res)
 
-    # Deduplica finale per store + prezzo
     final_list: List[Dict[str, Any]] = []
     seen_final: Set[Tuple[str, float]] = set()
     verified_results.sort(key=lambda x: (x["price_num"], -x["hits"]))
@@ -816,7 +814,7 @@ def search_top_three_offers(
         if len(final_list) >= 3:
             break
 
-    return final_list
+    return final_list, rate_limited_any
 
 
 # --- Interfaccia principale ---
@@ -842,7 +840,7 @@ with st.sidebar:
     condition_choice = st.radio(
         "Condizione",
         options=["Nuovo", "Ricondizionato", "Usato", "Tutti"],
-        index=3,
+        index=0,
         help="Filtra tra prodotti nuovi, ricondizionati, usati oppure mostra tutte le condizioni.",
     )
     use_demo = st.checkbox(
@@ -870,7 +868,7 @@ with st.sidebar:
         "Prezzo minimo (0 = nessun limite)",
         min_value=0.0,
         step=50.0,
-        value=0.0,
+        value=100.0,
     )
     max_budget = st.number_input(
         "Prezzo massimo (0 = nessun limite)",
@@ -883,7 +881,7 @@ col_input, col_btn = st.columns([4, 1], vertical_alignment="bottom")
 with col_input:
     device_query = st.text_input(
         "Quale device stai cercando?",
-        placeholder="Es. Apple iPad mini, Apple iPhone 15 Pro Max, MacBook Air...",
+        placeholder="Es. Apple iPad Pro 11, Apple iPad mini, Apple iPhone 15 Pro Max...",
         value="",
     )
 with col_btn:
@@ -919,9 +917,9 @@ if search_clicked or quick_query:
                     st.info("Chiave SERPAPI_API_KEY non trovata nei Secrets: sto mostrando risultati Demo.")
             else:
                 with st.spinner(
-                    f"Sto cercando e verificando i prezzi reali sulle pagine ({market_scope} • {condition_choice}) per '{active_query}'..."
+                    f"Sto cercando e verificando i prezzi reali ({market_scope} • {condition_choice}) per '{active_query}'..."
                 ):
-                    top_three = search_top_three_offers(
+                    top_three, hit_429 = search_top_three_offers(
                         query=active_query,
                         api_key=secret_key,
                         market_scope=market_scope,
@@ -932,6 +930,11 @@ if search_clicked or quick_query:
                         exclude_accessories=no_accessories,
                         exclude_contracts=no_contracts,
                         strict_match=strict_relevance,
+                    )
+
+                if hit_429:
+                    st.warning(
+                        "SerpApi ha applicato temporaneamente il limite di richieste (429): attendi qualche secondo prima di lanciare una nuova ricerca o seleziona 'Italia' per ridurre le chiamate."
                     )
 
             if not top_three:
@@ -987,6 +990,6 @@ if search_clicked or quick_query:
                             st.link_button("Vai all'offerta", offer_url, use_container_width=True)
 
         except requests.HTTPError as http_err:
-            st.error(f"Errore HTTP durante la ricerca: {http_err}")
+            st.error(f"Errore HTTP durante la ricerca: {redact_api_key(str(http_err), secret_key)}")
         except Exception as exc:
-            st.error(f"Si è verificato un errore durante la ricerca: {exc}")
+            st.error(f"Si è verificato un errore durante la ricerca: {redact_api_key(str(exc), secret_key)}")
