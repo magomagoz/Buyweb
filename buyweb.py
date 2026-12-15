@@ -3,7 +3,7 @@ import json
 import re
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote_plus
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 import requests
 import streamlit as st
 
@@ -111,6 +111,7 @@ NON_STORE_DOMAINS: Set[str] = {
     "tomshw.it", "hwupgrade.it", "gsmarena.com", "notebookcheck.net",
     "frandroid.com", "01net.com", "xatakamovil.com", "xataka.com",
     "chip.de", "computerbild.de", "netzwelt.de", "teltarif.de", "wikipedia.org",
+    "duckduckgo.com", "google.com", "google.it",
 }
 
 REFURBISHED_KEYWORDS: Set[str] = {
@@ -393,29 +394,75 @@ def get_market_configs(market_scope: str) -> List[Tuple[str, str, str]]:
     ]
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def get_serpapi_account_status(api_key: str) -> Dict[str, Any]:
+    """Controlla lo stato dell'account SerpApi senza consumare crediti di ricerca."""
+    if not api_key:
+        return {}
+    try:
+        r = requests.get("https://serpapi.com/account.json", params={"api_key": api_key}, timeout=10)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return {}
+
+
 def safe_serpapi_get(params: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
-    """
-    Esegue una chiamata a SerpApi.
-    Ritorna (payload, rate_limited). Se riceve 429, attende brevemente e riprova una volta.
-    """
-    for attempt in range(2):
-        resp = requests.get("https://serpapi.com/search.json", params=params, timeout=30)
-        if resp.status_code == 429:
-            if attempt == 0:
-                time.sleep(1.5)
-                continue
+    resp = requests.get("https://serpapi.com/search.json", params=params, timeout=25)
+    if resp.status_code == 429:
+        return {}, True
+    resp.raise_for_status()
+    payload = resp.json()
+    if "error" in payload:
+        err_msg = str(payload["error"]).lower()
+        if "hasn't returned any results" in err_msg or "no results" in err_msg:
+            return {}, False
+        if "rate limit" in err_msg or "too many requests" in err_msg:
             return {}, True
-        resp.raise_for_status()
-        payload = resp.json()
-        if "error" in payload:
-            err_msg = str(payload["error"]).lower()
-            if "hasn't returned any results" in err_msg or "no results" in err_msg:
-                return {}, False
-            if "rate limit" in err_msg or "too many requests" in err_msg:
-                return {}, True
-            raise RuntimeError(payload["error"])
-        return payload, False
-    return {}, True
+        raise RuntimeError(payload["error"])
+    return payload, False
+
+
+def search_duckduckgo_fallback(query_str: str, gl: str) -> List[Dict[str, str]]:
+    """
+    Motore di fallback gratuito (senza API key) quando SerpApi restituisce 429.
+    Estrae titolo, URL reale dello store e snippet da DuckDuckGo HTML.
+    """
+    kl_map = {"it": "it-it", "de": "de-de", "fr": "fr-fr", "es": "es-es", "uk": "uk-en", "us": "us-en"}
+    kl = kl_map.get(gl, "it-it")
+    results: List[Dict[str, str]] = []
+    try:
+        resp = requests.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": query_str, "kl": kl},
+            headers=BROWSER_HEADERS,
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            return []
+        html = resp.text
+
+        blocks = re.findall(
+            r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>.*?'
+            r'(?:<a[^>]+class="result__snippet"[^>]*>(.*?)</a>|<div[^>]+class="result__snippet"[^>]*>(.*?)</div>)',
+            html,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        for raw_href, raw_title, snip1, snip2 in blocks:
+            href = raw_href
+            if "uddg=" in href:
+                parsed = parse_qs(urlparse(href).query)
+                href = unquote(parsed.get("uddg", [""])[0])
+            clean_url = sanitize_url(href)
+            if not clean_url:
+                continue
+            title = re.sub(r"<[^>]+>", "", raw_title).strip()
+            snippet = re.sub(r"<[^>]+>", "", (snip1 or snip2 or "")).strip()
+            results.append({"title": title, "link": clean_url, "snippet": snippet})
+    except Exception:
+        return []
+    return results
 
 
 def _extract_jsonld_offers(html: str, query_tokens: List[str]) -> List[Tuple[str, float]]:
@@ -492,7 +539,7 @@ def verify_candidate_on_live_page(
     try:
         resp = requests.get(url, headers=BROWSER_HEADERS, timeout=10, allow_redirects=True)
         if resp.status_code >= 400 or not resp.text:
-            return candidate
+            return None if candidate.get("needs_verification") else candidate
         html = resp.text[:400_000]
     except Exception:
         return None if candidate.get("needs_verification") else candidate
@@ -597,7 +644,7 @@ def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
     ]
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=1800, show_spinner=False)
 def search_top_three_offers(
     query: str,
     api_key: str,
@@ -611,8 +658,9 @@ def search_top_three_offers(
     strict_match: bool = True,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """
-    Ritorna (top_3_offerte, hit_rate_limit).
-    Usa 1 chiamata Google Search per mercato per evitare errori 429 su SerpApi.
+    Ritorna (top_3_offerte, used_fallback_engine).
+    Usa SerpApi come motore primario; se riceve 429 (limite orario/mensile),
+    passa automaticamente a DuckDuckGo Search senza bloccare la ricerca.
     """
     cleaned_q = clean_query_text(query)
     if store_filter.strip():
@@ -629,34 +677,50 @@ def search_top_three_offers(
 
     raw_candidates: List[Dict[str, Any]] = []
     seen_urls: Set[str] = set()
-    rate_limited_any = False
+    used_fallback = False
 
     for idx_m, (gl, hl, market_label) in enumerate(markets):
         if idx_m > 0:
             time.sleep(0.35)
 
         localized_q = build_localized_query(cleaned_q, condition, gl)
-        params = {
-            "engine": "google",
-            "q": localized_q,
-            "api_key": api_key,
-            "gl": gl,
-            "hl": hl,
-            "num": 20,
-        }
-        payload, is_429 = safe_serpapi_get(params)
-        if is_429:
-            rate_limited_any = True
-            # Se già abbiamo candidati validi, non martelliamo ulteriormente l'API
-            if len(raw_candidates) >= 6:
-                break
-            continue
+        payload: Dict[str, Any] = {}
+        is_429 = True
 
-        # A) Blocchi shopping inclusi nella risposta Google Search
-        shopping_blocks = (
-            (payload.get("shopping_results") or [])
-            + (payload.get("inline_shopping_results") or [])
-        )
+        if api_key and not used_fallback:
+            params = {
+                "engine": "google",
+                "q": localized_q,
+                "api_key": api_key,
+                "gl": gl,
+                "hl": hl,
+                "num": 20,
+            }
+            payload, is_429 = safe_serpapi_get(params)
+            if is_429:
+                used_fallback = True
+
+        if is_429 or not api_key:
+            # Fallback automatico su DuckDuckGo Search
+            ddg_rows = search_duckduckgo_fallback(localized_q, gl)
+            organic_list = [
+                {
+                    "title": r["title"],
+                    "link": r["link"],
+                    "snippet": r["snippet"],
+                    "source": "",
+                }
+                for r in ddg_rows
+            ]
+            shopping_blocks = []
+        else:
+            shopping_blocks = (
+                (payload.get("shopping_results") or [])
+                + (payload.get("inline_shopping_results") or [])
+            )
+            organic_list = payload.get("organic_results") or []
+
+        # A) Blocchi shopping (quando disponibili da SerpApi)
         for item in shopping_blocks:
             title = (item.get("title") or "").strip()
             if not title:
@@ -712,8 +776,8 @@ def search_top_three_offers(
                 }
             )
 
-        # B) Risultati organici web
-        for org in (payload.get("organic_results") or []):
+        # B) Risultati organici (SerpApi o DuckDuckGo fallback)
+        for org in organic_list:
             title = (org.get("title") or "").strip()
             snippet = (org.get("snippet") or "").strip()
             org_link = sanitize_url(org.get("link"))
@@ -762,7 +826,8 @@ def search_top_three_offers(
                 price_num, currency_sym = extract_full_price_from_snippet(f"{title} {snippet}", gl)
 
             has_bnpl = is_bnpl_context(f"{title} {snippet}")
-            if price_num is None and not has_bnpl:
+            # Nel fallback DuckDuckGo mandiamo comunque alla verifica live i primi risultati store pertinenti
+            if price_num is None and not has_bnpl and not used_fallback:
                 continue
 
             if price_num is not None and not has_bnpl:
@@ -779,7 +844,7 @@ def search_top_three_offers(
                     "price_num": price_num if price_num is not None else 9999.0,
                     "currency_sym": currency_sym,
                     "price_display": format_amount(price_num, currency_sym),
-                    "delivery": "Google Search",
+                    "delivery": "Ricerca Web",
                     "link": org_link,
                     "thumbnail": sanitize_url(org.get("thumbnail")),
                     "hits": hits,
@@ -788,10 +853,10 @@ def search_top_three_offers(
             )
 
     raw_candidates.sort(key=lambda x: (x["price_num"], -x["hits"]))
-    to_verify = raw_candidates[:8]
+    to_verify = raw_candidates[:10]
 
     verified_results: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with ThreadPoolExecutor(max_workers=5) as executor:
         futures = [
             executor.submit(verify_candidate_on_live_page, cand, tokens, min_price, max_price)
             for cand in to_verify
@@ -814,7 +879,7 @@ def search_top_three_offers(
         if len(final_list) >= 3:
             break
 
-    return final_list, rate_limited_any
+    return final_list, used_fallback
 
 
 # --- Interfaccia principale ---
@@ -845,7 +910,7 @@ with st.sidebar:
     )
     use_demo = st.checkbox(
         "Usa modalità Demo (senza API key)",
-        value=not bool(secret_key),
+        value=False,
     )
     strict_relevance = st.checkbox(
         "Filtro pertinenza sul modello",
@@ -877,6 +942,14 @@ with st.sidebar:
         value=0.0,
     )
 
+    if secret_key:
+        acc = get_serpapi_account_status(secret_key)
+        if acc:
+            left = acc.get("plan_searches_left")
+            hourly = acc.get("account_rate_limit_per_hour")
+            if left is not None:
+                st.caption(f"Quota SerpApi residua: **{left}** ricerche/mese (limite: {hourly}/ora)")
+
 col_input, col_btn = st.columns([4, 1], vertical_alignment="bottom")
 with col_input:
     device_query = st.text_input(
@@ -906,20 +979,18 @@ if search_clicked or quick_query:
         min_val = min_budget if min_budget > 0 else None
         max_val = max_budget if max_budget > 0 else None
         try:
-            if use_demo or not secret_key:
+            if use_demo:
                 top_three = get_demo_offers(active_query, condition_choice)
                 if min_val is not None:
                     top_three = [o for o in top_three if o["price_num"] >= min_val]
                 if max_val is not None:
                     top_three = [o for o in top_three if o["price_num"] <= max_val]
                 top_three = top_three[:3]
-                if not use_demo and not secret_key:
-                    st.info("Chiave SERPAPI_API_KEY non trovata nei Secrets: sto mostrando risultati Demo.")
             else:
                 with st.spinner(
                     f"Sto cercando e verificando i prezzi reali ({market_scope} • {condition_choice}) per '{active_query}'..."
                 ):
-                    top_three, hit_429 = search_top_three_offers(
+                    top_three, used_fb = search_top_three_offers(
                         query=active_query,
                         api_key=secret_key,
                         market_scope=market_scope,
@@ -932,9 +1003,9 @@ if search_clicked or quick_query:
                         strict_match=strict_relevance,
                     )
 
-                if hit_429:
-                    st.warning(
-                        "SerpApi ha applicato temporaneamente il limite di richieste (429): attendi qualche secondo prima di lanciare una nuova ricerca o seleziona 'Italia' per ridurre le chiamate."
+                if used_fb and secret_key:
+                    st.info(
+                        "Limite temporaneo SerpApi raggiunto (429): la ricerca è stata completata automaticamente tramite motore web alternativo."
                     )
 
             if not top_three:
