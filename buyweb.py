@@ -96,6 +96,69 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# Top 5 siti web tech per usato e ricondizionato nei 5 principali mercati europei
+REFURB_USED_SITES_BY_COUNTRY: Dict[str, List[str]] = {
+    "it": [
+        "backmarket.it",
+        "refurbed.it",
+        "subito.it",
+        "smartgeneration.it",
+        "swappie.com",
+    ],
+    "es": [
+        "backmarket.es",
+        "es.wallapop.com",
+        "cashconverters.es",
+        "pccomponentes.com",
+        "certideal.es",
+    ],
+    "fr": [
+        "backmarket.fr",
+        "leboncoin.fr",
+        "fr.shopping.rakuten.com",
+        "certideal.com",
+        "yesyes.fr",
+    ],
+    "uk": [
+        "backmarket.co.uk",
+        "uk.webuy.com",
+        "musicmagpie.co.uk",
+        "ebay.co.uk",
+        "envirofone.com",
+    ],
+    "de": [
+        "rebuy.de",
+        "refurbed.de",
+        "backmarket.de",
+        "asgoodasnew.de",
+        "clevertronic.de",
+    ],
+}
+
+# Domini prevalentemente dedicati all'usato / annunci diretti
+USED_PRIMARY_DOMAINS: Set[str] = {
+    "subito.it",
+    "es.wallapop.com",
+    "wallapop.com",
+    "cashconverters.es",
+    "leboncoin.fr",
+    "fr.shopping.rakuten.com",
+    "uk.webuy.com",
+    "ebay.co.uk",
+    "ebay.it",
+    "ebay.de",
+    "ebay.fr",
+    "ebay.es",
+    "vinted.it",
+    "vinted.fr",
+    "vinted.es",
+    "tatamax.it",
+}
+
+ALL_TRUSTED_REFURB_USED_DOMAINS: Set[str] = {
+    dom for sites in REFURB_USED_SITES_BY_COUNTRY.values() for dom in sites
+} | USED_PRIMARY_DOMAINS
+
 KNOWN_TECH_BRANDS: Set[str] = {
     "apple", "iphone", "ipad", "macbook", "imac", "airpods", "watch",
     "samsung", "galaxy", "oppo", "xiaomi", "redmi", "poco", "realme",
@@ -117,13 +180,16 @@ NON_STORE_DOMAINS: Set[str] = {
 REFURBISHED_KEYWORDS: Set[str] = {
     "ricondizionato", "ricondizionati", "refurbished", "rinnovato", "renewed",
     "reconditionné", "reconditionne", "wiederaufbereitet", "generalüberholt",
-    "reacondicionado", "back market", "backmarket", "swappie", "refurbed", "certideal",
+    "reacondicionado", "back market", "backmarket", "swappie", "refurbed",
+    "certideal", "rebuy", "asgoodasnew", "clevertronic", "smartgeneration",
+    "musicmagpie", "envirofone", "yesyes",
 }
 
 USED_KEYWORDS: Set[str] = {
     "usato", "usata", "usati", "seconda mano", "second hand", "secondhand",
     "used", "pre-owned", "preowned", "occasion", "gebraucht", "segunda mano",
-    "subito.it", "wallapop", "vinted", "tatamax",
+    "subito", "wallapop", "leboncoin", "vinted", "tatamax", "cash converters",
+    "webuy", "cex",
 }
 
 BROWSER_HEADERS: Dict[str, str] = {
@@ -284,6 +350,11 @@ def is_blog_or_news_site(url: str, store_name: str) -> bool:
     return any(dom in low_url or dom.rstrip(".") in low_store for dom in NON_STORE_DOMAINS)
 
 
+def is_trusted_refurb_used_domain(url: str) -> bool:
+    low_url = url.lower()
+    return any(dom in low_url for dom in ALL_TRUSTED_REFURB_USED_DOMAINS)
+
+
 def tokenize_query(query: str) -> List[str]:
     raw_tokens = re.findall(r"[a-z0-9àèéìòù]+", query.lower())
     stopwords = {
@@ -337,26 +408,53 @@ def matches_condition(text_blob: str, condition: str) -> bool:
     return True
 
 
-def build_localized_query(base_query: str, condition: str, gl: str) -> str:
+def build_localized_query(
+    base_query: str,
+    condition: str,
+    gl: str,
+    has_manual_store: bool = False,
+) -> str:
+    """
+    Costruisce la query mirata per mercato e condizione.
+    Per Ricondizionato e Usato sfrutta i 5 siti principali del paese (IT, ES, FR, UK, DE).
+    """
+    country_sites = REFURB_USED_SITES_BY_COUNTRY.get(gl, [])
+
     if condition == "Ricondizionato":
         term = {
             "it": "ricondizionato",
             "de": "refurbished",
             "fr": "reconditionné",
             "es": "reacondicionado",
+            "uk": "refurbished",
         }.get(gl, "refurbished")
+
+        if country_sites and not has_manual_store:
+            # Seleziona i siti del paese dedicati principalmente al ricondizionato
+            refurb_sites = [s for s in country_sites if s not in USED_PRIMARY_DOMAINS] or country_sites
+            site_clause = " OR ".join(f"site:{d}" for d in refurb_sites[:5])
+            return f"({site_clause}) {base_query} {term}"
         return f"{base_query} {term}"
+
     if condition == "Usato":
         term = {
             "it": "usato",
             "de": "gebraucht",
             "fr": "occasion",
             "es": "segunda mano",
+            "uk": "used",
         }.get(gl, "used")
+
+        if country_sites and not has_manual_store:
+            # Include sia portali dell'usato sia store multi-grado del paese
+            site_clause = " OR ".join(f"site:{d}" for d in country_sites[:5])
+            return f"({site_clause}) {base_query} {term}"
         return f"{base_query} {term}"
+
     if condition == "Nuovo":
         prefix = "acquista" if gl == "it" else "buy"
         return f"{prefix} {base_query}"
+
     return base_query
 
 
@@ -385,10 +483,13 @@ def get_market_configs(market_scope: str) -> List[Tuple[str, str, str]]:
             ("de", "de", "Germania"),
             ("fr", "fr", "Francia"),
             ("es", "es", "Spagna"),
+            ("uk", "en", "Regno Unito"),
         ]
     return [
         ("it", "it", "Italia"),
         ("de", "de", "Germania"),
+        ("fr", "fr", "Francia"),
+        ("es", "es", "Spagna"),
         ("uk", "en", "Regno Unito"),
         ("us", "en", "Stati Uniti"),
     ]
@@ -396,7 +497,6 @@ def get_market_configs(market_scope: str) -> List[Tuple[str, str, str]]:
 
 @st.cache_data(ttl=120, show_spinner=False)
 def get_serpapi_account_status(api_key: str) -> Dict[str, Any]:
-    """Controlla lo stato dell'account SerpApi senza consumare crediti di ricerca."""
     if not api_key:
         return {}
     try:
@@ -425,10 +525,6 @@ def safe_serpapi_get(params: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
 
 
 def search_duckduckgo_fallback(query_str: str, gl: str) -> List[Dict[str, str]]:
-    """
-    Motore di fallback gratuito (senza API key) quando SerpApi restituisce 429.
-    Estrae titolo, URL reale dello store e snippet da DuckDuckGo HTML.
-    """
     kl_map = {"it": "it-it", "de": "de-de", "fr": "fr-fr", "es": "es-es", "uk": "uk-en", "us": "us-en"}
     kl = kl_map.get(gl, "it-it")
     results: List[Dict[str, str]] = []
@@ -571,7 +667,7 @@ def verify_candidate_on_live_page(
             for m in re.finditer(core_pattern, visible_text, flags=re.IGNORECASE):
                 window = visible_text[max(0, m.start() - 40): min(len(visible_text), m.end() + 220)]
                 for pm in re.finditer(
-                    r"(?:da\s+)?(?:€|EUR)\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?|\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?\s*(?:€|EUR)",
+                    r"(?:da\s+)?(?:€|EUR|£|\$)\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?|\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?\s*(?:€|EUR|£|\$)",
                     window,
                     flags=re.IGNORECASE,
                 ):
@@ -606,14 +702,85 @@ def verify_candidate_on_live_page(
 def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
     base_name = clean_query_text(query) or "Apple iPad Pro 11"
     cond_tag = "" if condition == "Tutti" else f" ({condition})"
-    factor = 1.0 if condition in {"Nuovo", "Tutti"} else (0.78 if condition == "Ricondizionato" else 0.65)
+    if condition == "Ricondizionato":
+        return [
+            {
+                "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
+                "store": "rebuy.de",
+                "market_label": "Germania",
+                "price_num": 649.00,
+                "price_display": "€ 649,00",
+                "delivery": "Prezzo verificato sul sito",
+                "link": "https://www.rebuy.de",
+                "thumbnail": "",
+                "hits": 4,
+            },
+            {
+                "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
+                "store": "backmarket.it",
+                "market_label": "Italia",
+                "price_num": 669.00,
+                "price_display": "€ 669,00",
+                "delivery": "Prezzo verificato sul sito",
+                "link": "https://www.backmarket.it",
+                "thumbnail": "",
+                "hits": 4,
+            },
+            {
+                "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
+                "store": "refurbed.it",
+                "market_label": "Italia",
+                "price_num": 689.00,
+                "price_display": "€ 689,00",
+                "delivery": "Prezzo verificato sul sito",
+                "link": "https://www.refurbed.it",
+                "thumbnail": "",
+                "hits": 4,
+            },
+        ]
+    if condition == "Usato":
+        return [
+            {
+                "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
+                "store": "es.wallapop.com",
+                "market_label": "Spagna",
+                "price_num": 540.00,
+                "price_display": "€ 540,00",
+                "delivery": "Prezzo verificato sul sito",
+                "link": "https://es.wallapop.com",
+                "thumbnail": "",
+                "hits": 4,
+            },
+            {
+                "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
+                "store": "subito.it",
+                "market_label": "Italia",
+                "price_num": 560.00,
+                "price_display": "€ 560,00",
+                "delivery": "Prezzo verificato sul sito",
+                "link": "https://www.subito.it",
+                "thumbnail": "",
+                "hits": 4,
+            },
+            {
+                "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
+                "store": "leboncoin.fr",
+                "market_label": "Francia",
+                "price_num": 575.00,
+                "price_display": "€ 575,00",
+                "delivery": "Prezzo verificato sul sito",
+                "link": "https://www.leboncoin.fr",
+                "thumbnail": "",
+                "hits": 4,
+            },
+        ]
     return [
         {
             "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
-            "store": "Amazon.de" if condition != "Usato" else "Tatamax",
-            "market_label": "Germania" if condition != "Usato" else "Italia",
-            "price_num": round(899.00 * factor, 2),
-            "price_display": format_amount(round(899.00 * factor, 2), "€"),
+            "store": "Amazon.de",
+            "market_label": "Germania",
+            "price_num": 899.00,
+            "price_display": "€ 899,00",
             "delivery": "Prezzo verificato sul sito",
             "link": "https://www.amazon.de",
             "thumbnail": "",
@@ -621,10 +788,10 @@ def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
         },
         {
             "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
-            "store": "Back Market" if condition == "Ricondizionato" else "Amazon.it",
+            "store": "Amazon.it",
             "market_label": "Italia",
-            "price_num": round(929.00 * factor, 2),
-            "price_display": format_amount(round(929.00 * factor, 2), "€"),
+            "price_num": 929.00,
+            "price_display": "€ 929,00",
             "delivery": "Prezzo verificato sul sito",
             "link": "https://www.amazon.it",
             "thumbnail": "",
@@ -632,10 +799,10 @@ def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
         },
         {
             "title": f"{base_name} 256GB{cond_tag}",
-            "store": "MediaWorld" if condition == "Nuovo" else "eBay",
+            "store": "MediaWorld",
             "market_label": "Italia",
-            "price_num": round(949.00 * factor, 2),
-            "price_display": format_amount(round(949.00 * factor, 2), "€"),
+            "price_num": 949.00,
+            "price_display": "€ 949,00",
             "delivery": "Prezzo verificato sul sito",
             "link": "https://www.mediaworld.it",
             "thumbnail": "",
@@ -657,13 +824,9 @@ def search_top_three_offers(
     exclude_contracts: bool = True,
     strict_match: bool = True,
 ) -> Tuple[List[Dict[str, Any]], bool]:
-    """
-    Ritorna (top_3_offerte, used_fallback_engine).
-    Usa SerpApi come motore primario; se riceve 429 (limite orario/mensile),
-    passa automaticamente a DuckDuckGo Search senza bloccare la ricerca.
-    """
     cleaned_q = clean_query_text(query)
-    if store_filter.strip():
+    has_manual_store = bool(store_filter.strip())
+    if has_manual_store:
         cleaned_q = f"{cleaned_q} {store_filter.strip()}"
 
     markets = get_market_configs(market_scope)
@@ -683,7 +846,12 @@ def search_top_three_offers(
         if idx_m > 0:
             time.sleep(0.35)
 
-        localized_q = build_localized_query(cleaned_q, condition, gl)
+        localized_q = build_localized_query(
+            cleaned_q,
+            condition,
+            gl,
+            has_manual_store=has_manual_store,
+        )
         payload: Dict[str, Any] = {}
         is_429 = True
 
@@ -701,7 +869,6 @@ def search_top_three_offers(
                 used_fallback = True
 
         if is_429 or not api_key:
-            # Fallback automatico su DuckDuckGo Search
             ddg_rows = search_duckduckgo_fallback(localized_q, gl)
             organic_list = [
                 {
@@ -720,7 +887,7 @@ def search_top_three_offers(
             )
             organic_list = payload.get("organic_results") or []
 
-        # A) Blocchi shopping (quando disponibili da SerpApi)
+        # A) Blocchi shopping
         for item in shopping_blocks:
             title = (item.get("title") or "").strip()
             if not title:
@@ -748,7 +915,7 @@ def search_top_three_offers(
                 continue
             if exclude_contracts and has_contract_or_subscription(f"{title} {store_name}"):
                 continue
-            if not matches_condition(f"{title} {store_name}", condition):
+            if not matches_condition(f"{title} {store_name} {offer_url}", condition):
                 continue
 
             ok, hits = is_relevant_product(title, tokens, strict_match=strict_match)
@@ -759,6 +926,7 @@ def search_top_three_offers(
                 continue
             seen_urls.add(offer_url)
 
+            trusted_bonus = 1 if is_trusted_refurb_used_domain(offer_url) else 0
             currency_sym = detect_currency_symbol(item.get("price") or raw_price, gl)
             raw_candidates.append(
                 {
@@ -771,12 +939,12 @@ def search_top_three_offers(
                     "delivery": (item.get("delivery") or "").strip(),
                     "link": offer_url,
                     "thumbnail": sanitize_url(item.get("thumbnail")),
-                    "hits": hits,
+                    "hits": hits + trusted_bonus,
                     "needs_verification": False,
                 }
             )
 
-        # B) Risultati organici (SerpApi o DuckDuckGo fallback)
+        # B) Risultati organici (inclusi i 25 siti europei per Usato e Ricondizionato)
         for org in organic_list:
             title = (org.get("title") or "").strip()
             snippet = (org.get("snippet") or "").strip()
@@ -820,14 +988,16 @@ def search_top_three_offers(
                 .get("price")
             )
             price_num = parse_price(rich_price)
-            currency_sym = detect_currency_symbol(rich_price, gl)
+            currency_sym = detect_currency_symbol(rich_price or f"{title} {snippet}", gl)
 
             if price_num is None:
                 price_num, currency_sym = extract_full_price_from_snippet(f"{title} {snippet}", gl)
 
+            is_trusted_site = is_trusted_refurb_used_domain(org_link)
             has_bnpl = is_bnpl_context(f"{title} {snippet}")
-            # Nel fallback DuckDuckGo mandiamo comunque alla verifica live i primi risultati store pertinenti
-            if price_num is None and not has_bnpl and not used_fallback:
+
+            # I 25 siti top europei vengono sempre inviati alla verifica live anche senza prezzo nello snippet
+            if price_num is None and not has_bnpl and not used_fallback and not is_trusted_site:
                 continue
 
             if price_num is not None and not has_bnpl:
@@ -836,6 +1006,7 @@ def search_top_three_offers(
                 if max_price is not None and max_price > 0 and price_num > max_price:
                     continue
 
+            trusted_bonus = 1 if is_trusted_site else 0
             raw_candidates.append(
                 {
                     "title": title,
@@ -844,19 +1015,19 @@ def search_top_three_offers(
                     "price_num": price_num if price_num is not None else 9999.0,
                     "currency_sym": currency_sym,
                     "price_display": format_amount(price_num, currency_sym),
-                    "delivery": "Ricerca Web",
+                    "delivery": "Store Certificato" if is_trusted_site else "Ricerca Web",
                     "link": org_link,
                     "thumbnail": sanitize_url(org.get("thumbnail")),
-                    "hits": hits,
+                    "hits": hits + trusted_bonus,
                     "needs_verification": True,
                 }
             )
 
     raw_candidates.sort(key=lambda x: (x["price_num"], -x["hits"]))
-    to_verify = raw_candidates[:10]
+    to_verify = raw_candidates[:12]
 
     verified_results: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=5) as executor:
+    with ThreadPoolExecutor(max_workers=6) as executor:
         futures = [
             executor.submit(verify_candidate_on_live_page, cand, tokens, min_price, max_price)
             for cand in to_verify
@@ -885,7 +1056,7 @@ def search_top_three_offers(
 # --- Interfaccia principale ---
 st.title("🛒 Tech Price Finder — Top 3 Migliori Prezzi")
 st.caption(
-    "Analizza i risultati e verifica i prezzi reali direttamente sulle pagine degli store (escludendo rate e acconti)."
+    "Confronta i prezzi reali in Italia ed Europa, con focus dedicato sui Top 25 siti europei per Usato e Ricondizionato."
 )
 
 secret_key = ""
@@ -900,13 +1071,13 @@ with st.sidebar:
         "Mercato",
         options=["Italia", "Europa", "Mondo"],
         index=1,
-        help="Scegli se cercare solo in Italia, in Europa (default) o nel Mondo.",
+        help="Europa include Italia, Germania, Francia, Spagna e Regno Unito.",
     )
     condition_choice = st.radio(
         "Condizione",
         options=["Nuovo", "Ricondizionato", "Usato", "Tutti"],
         index=0,
-        help="Filtra tra prodotti nuovi, ricondizionati, usati oppure mostra tutte le condizioni.",
+        help="Per Ricondizionato e Usato interroga prioritariamente i 5 principali store tech di ogni paese.",
     )
     use_demo = st.checkbox(
         "Usa modalità Demo (senza API key)",
@@ -927,7 +1098,7 @@ with st.sidebar:
     )
     store_hint = st.text_input(
         "Filtra per sito specifico (opzionale)",
-        placeholder="es. MediaWorld, Amazon, Unieuro",
+        placeholder="es. Back Market, Subito, rebuy, Wallapop",
     )
     min_budget = st.number_input(
         "Prezzo minimo (0 = nessun limite)",
@@ -941,6 +1112,17 @@ with st.sidebar:
         step=50.0,
         value=0.0,
     )
+
+    with st.expander("Top 25 siti Usato / Ricondizionato"):
+        country_names = {
+            "it": "🇮🇹 Italia",
+            "es": "🇪🇸 Spagna",
+            "fr": "🇫🇷 Francia",
+            "uk": "🇬🇧 Regno Unito",
+            "de": "🇩🇪 Germania",
+        }
+        for code, sites in REFURB_USED_SITES_BY_COUNTRY.items():
+            st.markdown(f"**{country_names[code]}:** " + ", ".join(f"`{s}`" for s in sites))
 
     if secret_key:
         acc = get_serpapi_account_status(secret_key)
@@ -967,8 +1149,8 @@ if ex1.button("Apple iPad mini", use_container_width=True):
     quick_query = "Apple iPad mini"
 if ex2.button("Apple iPhone 15 Pro Max", use_container_width=True):
     quick_query = "Apple iPhone 15 Pro Max"
-if ex3.button("iPad 11” nero", use_container_width=True):
-    quick_query = "iPad 11” nero"
+if ex3.button("Apple iPad Pro 11", use_container_width=True):
+    quick_query = "Apple iPad Pro 11"
 
 active_query = clean_query_text(quick_query or (device_query if (search_clicked or device_query.strip()) else ""))
 
