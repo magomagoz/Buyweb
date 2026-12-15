@@ -96,7 +96,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Top 5 siti web tech per usato e ricondizionato nei 5 principali mercati europei
+# Siti web tech di riferimento per usato e ricondizionato nei 5 principali mercati europei
 REFURB_USED_SITES_BY_COUNTRY: Dict[str, List[str]] = {
     "it": [
         "backmarket.it",
@@ -104,6 +104,7 @@ REFURB_USED_SITES_BY_COUNTRY: Dict[str, List[str]] = {
         "subito.it",
         "smartgeneration.it",
         "swappie.com",
+        "tatamax.it",
     ],
     "es": [
         "backmarket.es",
@@ -152,7 +153,6 @@ USED_PRIMARY_DOMAINS: Set[str] = {
     "vinted.it",
     "vinted.fr",
     "vinted.es",
-    "tatamax.it",
 }
 
 ALL_TRUSTED_REFURB_USED_DOMAINS: Set[str] = {
@@ -182,7 +182,7 @@ REFURBISHED_KEYWORDS: Set[str] = {
     "reconditionné", "reconditionne", "wiederaufbereitet", "generalüberholt",
     "reacondicionado", "back market", "backmarket", "swappie", "refurbed",
     "certideal", "rebuy", "asgoodasnew", "clevertronic", "smartgeneration",
-    "musicmagpie", "envirofone", "yesyes",
+    "musicmagpie", "envirofone", "yesyes", "tatamax",
 }
 
 USED_KEYWORDS: Set[str] = {
@@ -416,7 +416,7 @@ def build_localized_query(
 ) -> str:
     """
     Costruisce la query mirata per mercato e condizione.
-    Per Ricondizionato e Usato sfrutta i 5 siti principali del paese (IT, ES, FR, UK, DE).
+    Per Ricondizionato e Usato sfrutta i siti principali del paese (incluso tatamax.it per l'Italia).
     """
     country_sites = REFURB_USED_SITES_BY_COUNTRY.get(gl, [])
 
@@ -430,9 +430,8 @@ def build_localized_query(
         }.get(gl, "refurbished")
 
         if country_sites and not has_manual_store:
-            # Seleziona i siti del paese dedicati principalmente al ricondizionato
             refurb_sites = [s for s in country_sites if s not in USED_PRIMARY_DOMAINS] or country_sites
-            site_clause = " OR ".join(f"site:{d}" for d in refurb_sites[:5])
+            site_clause = " OR ".join(f"site:{d}" for d in refurb_sites)
             return f"({site_clause}) {base_query} {term}"
         return f"{base_query} {term}"
 
@@ -446,8 +445,7 @@ def build_localized_query(
         }.get(gl, "used")
 
         if country_sites and not has_manual_store:
-            # Include sia portali dell'usato sia store multi-grado del paese
-            site_clause = " OR ".join(f"site:{d}" for d in country_sites[:5])
+            site_clause = " OR ".join(f"site:{d}" for d in country_sites)
             return f"({site_clause}) {base_query} {term}"
         return f"{base_query} {term}"
 
@@ -728,12 +726,12 @@ def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
             },
             {
                 "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
-                "store": "refurbed.it",
+                "store": "tatamax.it",
                 "market_label": "Italia",
                 "price_num": 689.00,
                 "price_display": "€ 689,00",
                 "delivery": "Prezzo verificato sul sito",
-                "link": "https://www.refurbed.it",
+                "link": "https://www.tatamax.it",
                 "thumbnail": "",
                 "hits": 4,
             },
@@ -753,23 +751,23 @@ def get_demo_offers(query: str, condition: str) -> List[Dict[str, Any]]:
             },
             {
                 "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
-                "store": "subito.it",
+                "store": "tatamax.it",
                 "market_label": "Italia",
-                "price_num": 560.00,
-                "price_display": "€ 560,00",
+                "price_num": 559.00,
+                "price_display": "€ 559,00",
                 "delivery": "Prezzo verificato sul sito",
-                "link": "https://www.subito.it",
+                "link": "https://www.tatamax.it",
                 "thumbnail": "",
                 "hits": 4,
             },
             {
                 "title": f"{base_name} 256GB Wi-Fi{cond_tag}",
-                "store": "leboncoin.fr",
-                "market_label": "Francia",
+                "store": "subito.it",
+                "market_label": "Italia",
                 "price_num": 575.00,
                 "price_display": "€ 575,00",
                 "delivery": "Prezzo verificato sul sito",
-                "link": "https://www.leboncoin.fr",
+                "link": "https://www.subito.it",
                 "thumbnail": "",
                 "hits": 4,
             },
@@ -944,7 +942,7 @@ def search_top_three_offers(
                 }
             )
 
-        # B) Risultati organici (inclusi i 25 siti europei per Usato e Ricondizionato)
+        # B) Risultati organici (inclusi i 26 siti europei per Usato e Ricondizionato, tra cui tatamax.it)
         for org in organic_list:
             title = (org.get("title") or "").strip()
             snippet = (org.get("snippet") or "").strip()
@@ -996,7 +994,6 @@ def search_top_three_offers(
             is_trusted_site = is_trusted_refurb_used_domain(org_link)
             has_bnpl = is_bnpl_context(f"{title} {snippet}")
 
-            # I 25 siti top europei vengono sempre inviati alla verifica live anche senza prezzo nello snippet
             if price_num is None and not has_bnpl and not used_fallback and not is_trusted_site:
                 continue
 
@@ -1056,7 +1053,7 @@ def search_top_three_offers(
 # --- Interfaccia principale ---
 st.title("🛒 Tech Price Finder — Top 3 Migliori Prezzi")
 st.caption(
-    "Confronta i prezzi reali in Italia ed Europa, con focus dedicato sui Top 25 siti europei per Usato e Ricondizionato."
+    "Confronta i prezzi reali in Italia ed Europa, con focus dedicato sui siti europei di riferimento per Usato e Ricondizionato."
 )
 
 secret_key = ""
@@ -1076,8 +1073,8 @@ with st.sidebar:
     condition_choice = st.radio(
         "Condizione",
         options=["Nuovo", "Ricondizionato", "Usato", "Tutti"],
-        index=1,
-        help="Per Ricondizionato e Usato interroga prioritariamente i 5 principali store tech di ogni paese.",
+        index=0,
+        help="Per Ricondizionato e Usato interroga prioritariamente gli store tech principali di ogni paese (incluso tatamax.it per l'Italia).",
     )
     use_demo = st.checkbox(
         "Usa modalità Demo (senza API key)",
@@ -1098,7 +1095,7 @@ with st.sidebar:
     )
     store_hint = st.text_input(
         "Filtra per sito specifico (opzionale)",
-        placeholder="es. Back Market, Subito, rebuy, Wallapop",
+        placeholder="es. Tatamax, Back Market, Subito, rebuy",
     )
     min_budget = st.number_input(
         "Prezzo minimo (0 = nessun limite)",
@@ -1113,7 +1110,7 @@ with st.sidebar:
         value=0.0,
     )
 
-    with st.expander("Top 25 siti Usato / Ricondizionato"):
+    with st.expander("Siti Usato / Ricondizionato per paese"):
         country_names = {
             "it": "🇮🇹 Italia",
             "es": "🇪🇸 Spagna",
